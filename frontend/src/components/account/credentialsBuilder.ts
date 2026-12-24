@@ -670,6 +670,47 @@ export function validateTraeCredentials(accessToken: string, refreshToken: strin
   return Boolean(accessToken.trim() || refreshToken.trim())
 }
 
+// ========== 豆包工作（扫码登录，Cookie 会话凭据；不做聊天转发） ==========
+// 凭据字段（snake_case，与后端约定一致）：cookie / sessionid / uid。
+// cookie 由扫码登录自动回填，也允许手工粘贴作为兜底；sessionid 可独立作为凭据。
+
+export function isDoubaoPlatform(platform: string): boolean {
+  return platform === 'doubao'
+}
+
+export interface DoubaoCredentialFields {
+  cookie: string
+  sessionid: string
+  uid: string
+  web_id?: string
+  tea_uuid?: string
+  device_id?: string
+}
+
+/**
+ * 组装豆包工作凭据。空字段不写入：
+ * 编辑态下敏感 cookie 被后端脱敏、无法回显，留空即表示沿用现有值。
+ */
+export function buildDoubaoCredentials(fields: DoubaoCredentialFields): Record<string, unknown> {
+  const credentials: Record<string, unknown> = {}
+  const cookie = fields.cookie.trim()
+  const sessionid = fields.sessionid.trim()
+  const uid = fields.uid.trim()
+  if (cookie) credentials.cookie = cookie
+  if (sessionid) credentials.sessionid = sessionid
+  if (uid) credentials.uid = uid
+  // 字节 WebView 指纹：扫码拿到的真实值优先，缺失时不写（后端按 uid 派生兜底）。
+  if (fields.web_id?.trim()) credentials.web_id = fields.web_id.trim()
+  if (fields.tea_uuid?.trim()) credentials.tea_uuid = fields.tea_uuid.trim()
+  if (fields.device_id?.trim()) credentials.device_id = fields.device_id.trim()
+  return credentials
+}
+
+/** 凭据校验：cookie 或 sessionid 至少填一个，uid 可选。 */
+export function validateDoubaoCredentials(cookie: string, sessionid: string): boolean {
+  return Boolean(cookie.trim() || sessionid.trim())
+}
+
 export function isMultiProtocolApiKeyPlatform(platform: string): boolean {
   return platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek' || platform === 'minimax' || platform === 'opencode_go'
 }

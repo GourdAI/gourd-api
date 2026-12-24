@@ -8,17 +8,19 @@ const {
   startTraeOAuthLoginMock,
   submitTraeOAuthCallbackMock,
   cancelTraeOAuthLoginMock,
+  showErrorMock,
 } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   startTraeOAuthLoginMock: vi.fn(),
   submitTraeOAuthCallbackMock: vi.fn(),
   cancelTraeOAuthLoginMock: vi.fn(),
+  showErrorMock: vi.fn(),
 }))
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError: showErrorMock,
     showSuccess: vi.fn(),
     showInfo: vi.fn(),
   }),
@@ -120,8 +122,61 @@ function mountModal(account: ReturnType<typeof buildTraeAccount>) {
   })
 }
 
+describe('EditAccountModal Trae credential preservation', () => {
+  beforeEach(() => {
+    showErrorMock.mockReset()
+    updateAccountMock.mockReset().mockResolvedValue({})
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+  })
+
+  it('saves without asking to refill tokens when the account already has credentials_status', async () => {
+    const wrapper = mountModal(buildTraeAccount(4301, 'u-existing'))
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="edit-trae-access-token"]').element as HTMLTextAreaElement).value).toBe('')
+    expect((wrapper.get('[data-testid="edit-trae-refresh-token"]').element as HTMLInputElement).value).toBe('')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).not.toHaveBeenCalledWith('admin.accounts.trae.credentialsRequired')
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(payload.credentials.access_token).toBeUndefined()
+    expect(payload.credentials.refresh_token).toBeUndefined()
+  })
+
+  it('still requires at least one token when there is no existing credential marker', async () => {
+    const account = buildTraeAccount(4302, '')
+    account.credentials_status = {}
+    account.credentials = { realm: 'cn', base_url: 'https://trae-api-cn.mchost.guru' }
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('admin.accounts.trae.credentialsRequired')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+  })
+
+  it('saves without refill when credentials_status is missing but the account has Trae credential traces', async () => {
+    const account = buildTraeAccount(4303, '294385745560155559')
+    delete account.credentials_status
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).not.toHaveBeenCalledWith('admin.accounts.trae.credentialsRequired')
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('EditAccountModal Trae browser login', () => {
   beforeEach(() => {
+    showErrorMock.mockReset()
     updateAccountMock.mockReset().mockResolvedValue({})
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     startTraeOAuthLoginMock.mockReset().mockResolvedValue({

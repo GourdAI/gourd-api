@@ -587,6 +587,8 @@
       <QoderCreditsCell v-if="account.platform === 'qoder'" :account="account" />
       <!-- Trae（apikey 账号）：剩余积分（浮点）+ 每日签到。 -->
       <TraeCreditsCell v-if="account.platform === 'trae'" :account="account" />
+      <!-- 豆包工作：额度 + 今日签到状态 + 连续签到天数。 -->
+      <DoubaoCreditsCell v-if="account.platform === 'doubao'" :account="account" />
       <!-- Today stats row (requests, tokens, cost, user_cost) -->
       <div
         v-if="todayStats"
@@ -645,7 +647,7 @@
 
       <!-- No data at all -->
       <div
-        v-if="!todayStats && !todayStatsLoading && !hasApiKeyQuota && !account.ollama_cloud_usage?.eligible && account.platform !== 'workbuddy' && account.platform !== 'qoder' && account.platform !== 'trae'"
+        v-if="!todayStats && !todayStatsLoading && !hasApiKeyQuota && !account.ollama_cloud_usage?.eligible && account.platform !== 'workbuddy' && account.platform !== 'qoder' && account.platform !== 'trae' && account.platform !== 'doubao'"
         class="text-xs text-gray-400"
       >-</div>
     </div>
@@ -669,6 +671,7 @@ import CNProviderBalanceCell from './CNProviderBalanceCell.vue'
 import WorkBuddyCreditsCell from './WorkBuddyCreditsCell.vue'
 import QoderCreditsCell from './QoderCreditsCell.vue'
 import TraeCreditsCell from './TraeCreditsCell.vue'
+import DoubaoCreditsCell from './DoubaoCreditsCell.vue'
 import OllamaCloudUsageCell from './OllamaCloudUsageCell.vue'
 import { cnQuotaCellVisible as cnQuotaCellVisibleFn, cnBalanceCellVisible as cnBalanceCellVisibleFn } from './credentialsBuilder'
 
@@ -730,6 +733,8 @@ let visibilityObserver: IntersectionObserver | null = null
 
 // Show usage windows for OAuth and Setup Token accounts
 const showUsageWindows = computed(() => {
+  // 豆包工作：额度/签到单元格自带探测，需展示（不依赖 OAuth 用量窗口）。
+  if (props.account.platform === 'doubao') return true
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   if (props.account.platform === 'gemini') return true
   // CN providers: apikey 账号也有滚动用量窗口（coding plan）或余额（payg），

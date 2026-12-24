@@ -2349,6 +2349,9 @@ func supportsOpenAIReasoningEffortMax(model string) bool {
 	if isOpenAIGPT6AstraModel(model) || isOpenAIGPT56Model(model) {
 		return true
 	}
+	if isMiniMaxOfficialEffortModel(model) {
+		return true
+	}
 
 	normalized := strings.ToLower(lastOpenAIModelSegment(model))
 	normalized = strings.ReplaceAll(normalized, "_", "-")
@@ -2368,6 +2371,37 @@ func supportsOpenAIReasoningEffortMax(model string) bool {
 	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
 		return true
 	case normalized == "k3" || strings.HasPrefix(normalized, "k3-"):
+		return true
+	default:
+		return false
+	}
+}
+
+// isMiniMaxOfficialEffortModel 判定模型是否属于 MiniMax 开放平台官方文档
+// （platform.minimaxi.com《模型对比》《模型调用·思考深度档位》《text-openai-api》）
+// 明确支持 reasoning_effort / output_config.effort 且带独立 max 档的家族：
+//   - MiniMax-M4 / M4-Highspeed：low/medium/high/xhigh/max，默认 max；
+//   - MiniMax-Internal-Model：同上；
+//   - MiniMax-M3.1-Flash：同上。
+//
+// 刻意**不**覆盖的 MiniMax 家族（官方文档已取证但无 max 档，维持旧折叠行为）：
+//   - MiniMax-M3：不支持深度调节（effort 被上游忽略）；
+//   - MiniMax-M2.x 系（含 mmodel=MiniMax-M2.7）：已列入历史模型，开放平台
+//     模型对比未登记其档位清单，无一手证据 → 不得宣告 max。
+//
+// 判定基于 lastOpenAIModelSegment 去供应商前缀后的家族名，minimax 前缀 +
+// 精确型号比对（minimax-m4 命中，minimax-m3 / m2.7 等按各自证据单独判定），
+// 绝不给「minimax-*」整族开 max。
+func isMiniMaxOfficialEffortModel(model string) bool {
+	normalized := strings.ToLower(lastOpenAIModelSegment(model))
+	normalized = strings.ReplaceAll(normalized, "_", "-")
+	normalized = strings.ReplaceAll(normalized, ".", "-")
+	normalized = strings.TrimSuffix(normalized, "-highspeed")
+	if !strings.HasPrefix(normalized, "minimax-") {
+		return false
+	}
+	switch normalized {
+	case "minimax-m4", "minimax-internal-model", "minimax-m3-1-flash":
 		return true
 	default:
 		return false

@@ -23,11 +23,24 @@ export const CONCRETE_PLATFORM_OPTIONS = [
   { value: 'opencode_go', label: 'OpenCode' },
   { value: 'workbuddy', label: 'WorkBuddy' },
   { value: 'qoder', label: 'Qoder' },
-  { value: 'trae', label: 'Trae' }
+  { value: 'trae', label: 'Trae' },
+  { value: 'doubao', label: '豆包工作' },
+  { value: 'joycode', label: 'JoyCode' },
+  { value: 'deveco', label: 'DevEco Code' }
 ] as const satisfies readonly PlatformOption<AccountPlatform>[]
 
-/** Platforms that can own a group. */
+/**
+ * Platforms that can own a group. `doubao` is an account-only platform (no chat
+ * forwarding / group routing), so it must not appear in group selectors.
+ */
+type GroupRoutePlatformOption = Exclude<
+  (typeof CONCRETE_PLATFORM_OPTIONS)[number],
+  { value: 'doubao' }
+>
+
 export const GROUP_PLATFORM_OPTIONS = [
-  ...CONCRETE_PLATFORM_OPTIONS,
+  ...CONCRETE_PLATFORM_OPTIONS.filter(
+    (option): option is GroupRoutePlatformOption => option.value !== 'doubao'
+  ),
   { value: 'composite', label: 'Composite' }
 ] as const satisfies readonly PlatformOption<GroupPlatform>[]

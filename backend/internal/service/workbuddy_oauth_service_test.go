@@ -49,21 +49,23 @@ func newWorkBuddyOAuthTestService(serverURL string) *WorkBuddyOAuthService {
 }
 
 // TestWorkBuddyOAuthGenerateAuthURLUsesCLIPlatformAndRealmHeaders 覆盖生成授权 URL 的
-// 请求形状（路径、platform=CLI 查询参数、空 JSON body）与 CN/global 双域请求头，
+// 请求形状（路径、platform 查询参数、空 JSON body）与 CN/global 双域请求头，
 // 并断言 state/authUrl 解析结果与 realm 回显。
+// 【2026-12-23 真机对齐】platform 取站点自己的 Platform（CN=workbuddy / GL=workbuddy-ai），
+// 不再硬编码 CLI；三端点由桌面端 node fetch 发出，恒无 Origin/Referer/XRW。
 func TestWorkBuddyOAuthGenerateAuthURLUsesCLIPlatformAndRealmHeaders(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name         string
 		realm        string
-		wantOrigin   string
-		wantBasePath string
+		wantPlatform string
+		wantUA       string
 	}{
-		{name: "cn realm", realm: "cn", wantOrigin: "https://www.codebuddy.cn"},
-		{name: "global realm", realm: "global", wantOrigin: "https://www.workbuddy.ai"},
+		{name: "cn realm", realm: "cn", wantPlatform: "workbuddy", wantUA: "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"},
+		{name: "global realm", realm: "global", wantPlatform: "workbuddy-ai", wantUA: "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"},
 		// 空/非法 realm 回落 cn（对齐 GetWorkbuddyRealm 缺省语义）。
-		{name: "empty realm falls back to cn", realm: "", wantOrigin: "https://www.codebuddy.cn"},
-		{name: "invalid realm falls back to cn", realm: "GLOBALX", wantOrigin: "https://www.codebuddy.cn"},
+		{name: "empty realm falls back to cn", realm: "", wantPlatform: "workbuddy", wantUA: "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"},
+		{name: "invalid realm falls back to cn", realm: "GLOBALX", wantPlatform: "workbuddy", wantUA: "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -108,15 +110,15 @@ func TestWorkBuddyOAuthGenerateAuthURLUsesCLIPlatformAndRealmHeaders(t *testing.
 			req := requests[0]
 			require.Equal(t, http.MethodPost, req.Method)
 			require.Equal(t, "/v2/plugin/auth/state", req.URL.Path)
-			// platform=CLI 是设备流的固定契约（上游据此走 CLI 登录分支）。
-			require.Equal(t, "platform=CLI", queries[0])
+			// platform 取站点自己的 Platform（真机 CN=workbuddy / GL=workbuddy-ai）。
+			require.Equal(t, "platform="+tc.wantPlatform, queries[0])
 			require.Equal(t, []string{"{}"}, bodies)
-			require.Equal(t, tc.wantOrigin, req.Header.Get("Origin"))
-			require.Equal(t, tc.wantOrigin+"/", req.Header.Get("Referer"))
-			require.Equal(t, "CLI/2.63.2 CodeBuddy/2.63.2", req.Header.Get("User-Agent"))
+			require.Empty(t, req.Header.Get("Origin"), "真机设备码端点不发 Origin")
+			require.Empty(t, req.Header.Get("Referer"), "真机设备码端点不发 Referer")
+			require.Equal(t, tc.wantUA, req.Header.Get("User-Agent"))
 			require.Equal(t, "application/json", req.Header.Get("Content-Type"))
 			require.Equal(t, "application/json, text/plain, */*", req.Header.Get("Accept"))
-			require.Equal(t, "XMLHttpRequest", req.Header.Get("X-Requested-With"))
+			require.Equal(t, "SaaS", req.Header.Get("X-Product"))
 		})
 	}
 }
@@ -250,8 +252,10 @@ func TestWorkBuddyOAuthExchangeStateCompletedParsesTokenAndAccount(t *testing.T)
 	require.Len(t, requests, 2)
 	require.Equal(t, "/v2/plugin/auth/token", requests[0].URL.Path)
 	require.Equal(t, "/v2/plugin/login/account", requests[1].URL.Path)
-	// global realm 的 Origin 与 base 同域。
-	require.Equal(t, "https://www.workbuddy.ai", requests[0].Header.Get("Origin"))
+	// 【2026-12-23 真机对齐】token 端点真机不发 Origin（桌面端 node fetch 无浏览器语义）；
+	// account 端点带 X-Domain（国际域）。
+	require.Empty(t, requests[0].Header.Get("Origin"), "真机设备码端点不发 Origin")
+	require.Equal(t, "www.workbuddy.ai", requests[1].Header.Get("X-Domain"))
 }
 
 // TestWorkBuddyOAuthExchangeStateToleratesAccountLookupFailure 覆盖 login/account 的
@@ -452,17 +456,43 @@ func TestWorkBuddyOAuthUpstreamBaseAndOriginPerRealm(t *testing.T) {
 }
 
 // TestWorkBuddyOAuthHeaderShape 直接断言请求头构造函数的完整形状（防字段丢失）。
+// 【2026-12-23 真机对齐】三端点（state/token/account）按 workbuddy2api-panel loginsite
+// 的逐头取证断言：不发 Origin/Referer/XRW；UA 为桌面端 RPC 族；哨兵值为 "true"。
 func TestWorkBuddyOAuthHeaderShape(t *testing.T) {
 	t.Parallel()
+	// state 端点：POST 带 Content-Type + X-Domain + 四个哨兵 + X-Custom-Channel-Id。
 	req, err := http.NewRequest(http.MethodPost, "https://example.com", strings.NewReader("{}"))
 	require.NoError(t, err)
-	applyWorkbuddyOAuthHeaders(req, "https://www.codebuddy.cn")
-	require.Equal(t, "https://www.codebuddy.cn", req.Header.Get("Origin"))
-	require.Equal(t, "https://www.codebuddy.cn/", req.Header.Get("Referer"))
-	require.Equal(t, "CLI/2.63.2 CodeBuddy/2.63.2", req.Header.Get("User-Agent"))
+	applyWorkbuddyOAuthHeaders(req, "cn", "state")
+	require.Empty(t, req.Header.Get("Origin"), "真机设备码端点不发 Origin")
+	require.Empty(t, req.Header.Get("Referer"), "真机设备码端点不发 Referer")
+	require.Empty(t, req.Header.Get("X-Requested-With"), "真机 RPC 族不发 X-Requested-With")
+	require.Equal(t, "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0", req.Header.Get("User-Agent"))
 	require.Equal(t, "application/json", req.Header.Get("Content-Type"))
 	require.Equal(t, "application/json, text/plain, */*", req.Header.Get("Accept"))
-	require.Equal(t, "XMLHttpRequest", req.Header.Get("X-Requested-With"))
+	require.Equal(t, "SaaS", req.Header.Get("X-Product"))
+	require.Len(t, req.Header.Get("X-Request-ID"), 32, "X-Request-ID 恒 32 hex 纯随机")
+	require.Equal(t, "www.workbuddy.cn", req.Header.Get("X-Domain"))
+	require.Equal(t, "unknown", req.Header.Get("X-Custom-Channel-Id"))
+	require.Equal(t, "true", req.Header.Get("X-No-Authorization"))
+	require.Equal(t, "true", req.Header.Get("X-No-User-Id"))
+	require.Equal(t, "true", req.Header.Get("X-No-Enterprise-Id"))
+	require.Equal(t, "true", req.Header.Get("X-No-Department-Info"))
+
+	// token 端点：GET 无 Content-Type、无 X-Domain（真机唯一缺它的端点）。
+	req2, err := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	require.NoError(t, err)
+	applyWorkbuddyOAuthHeaders(req2, "cn", "token")
+	require.Empty(t, req2.Header.Get("Content-Type"))
+	require.Empty(t, req2.Header.Get("X-Domain"))
+	require.Equal(t, "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0", req2.Header.Get("User-Agent"))
+
+	// global realm：UA 第二段为小写 slug，X-Domain 为国际域。
+	req3, err := http.NewRequest(http.MethodPost, "https://example.com", strings.NewReader("{}"))
+	require.NoError(t, err)
+	applyWorkbuddyOAuthHeaders(req3, "global", "state")
+	require.Equal(t, "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0", req3.Header.Get("User-Agent"))
+	require.Equal(t, "www.workbuddy.ai", req3.Header.Get("X-Domain"))
 }
 
 // workbuddyOAuthProxyRepoStub 是 ProxyRepository 的测试替身：只覆盖 GetByID，

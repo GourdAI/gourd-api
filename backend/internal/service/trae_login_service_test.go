@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -451,6 +452,161 @@ func TestTraeDeviceKeyPairIsFreshP256(t *testing.T) {
 	pub2, _, err := generateTraeDeviceKeyPair()
 	require.NoError(t, err)
 	require.NotEqual(t, pub, pub2)
+}
+
+// ---------------------------------------------------------------------------
+// 自动回调（免粘贴）：临时监听 + poll 轮询
+// ---------------------------------------------------------------------------
+
+func traeSessionTraceID(t *testing.T, svc *TraeLoginService, loginID string) string {
+	t.Helper()
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	session, ok := svc.pending[loginID]
+	require.True(t, ok, "会话必须仍在 pending：%s", loginID)
+	return session.LoginTraceID
+}
+
+func TestTraeAutoCallback_EndToEndAndOneShotPoll(t *testing.T) {
+	var exchange *httptest.Server
+	exchange = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case traeAuthCodeExchangePath:
+			writeTraeLoginJSON(w, http.StatusOK, `{"Result":{"AccessToken":"AT-AUTO","RefreshToken":"RT-AUTO","TokenExpireAt":1799999999000,"RefreshExpireAt":1899999999000}}`)
+		case traeGetUserInfo:
+			writeTraeLoginJSON(w, http.StatusOK, `{"Result":{"UserID":"7000000000000000002","ScreenName":"AutoUser"}}`)
+		default:
+			writeTraeLoginJSON(w, http.StatusNotFound, "404 page not found")
+		}
+	}))
+	defer exchange.Close()
+	withTraeLoginEndpoints(t, exchange.URL+"/guidance", exchange.URL)
+
+	svc, _ := newTraeLoginTestService(passthroughHandler)
+	result, err := svc.StartLogin(context.Background(), "cn", "", nil)
+	require.NoError(t, err)
+	// StartLogin 必须已把自动回调监听挂上（端口在池内）。
+	require.GreaterOrEqual(t, result.CallbackPort, traeCallbackPortBase)
+	require.Less(t, result.CallbackPort, traeCallbackPortBase+traeCallbackPortSpan)
+
+	// 会话未就绪前 poll 返回 pending（不是 404/410）。
+	pending, perr := svc.PollLogin(result.LoginID)
+	require.NoError(t, perr)
+	require.Equal(t, "pending", pending.Status)
+
+	// 模拟浏览器回跳：直接对真实监听端口发 GET（走完整 handleCallbackConn 链路）。
+	callback := traeRealCallbackURL(t, fmt.Sprintf("http://127.0.0.1:%d", result.CallbackPort),
+		// traceID 用会话真值：回跳校验「带了且不匹配才拒」。
+		traeSessionTraceID(t, svc, result.LoginID),
+		time.Now().Add(9*time.Minute).UnixMilli())
+	resp, gerr := http.Get(callback)
+	require.NoError(t, gerr)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "换票成功后回浏览器应显示「登录成功」页")
+	_ = resp.Body.Close()
+
+	// 换票成功后 poll 一次性消费：首取拿凭据，会话即销毁。
+	polled, perr := svc.PollLogin(result.LoginID)
+	require.NoError(t, perr)
+	require.Equal(t, "completed", polled.Status)
+	require.Equal(t, "AT-AUTO", polled.Credentials.AccessToken)
+	require.Equal(t, "AutoUser", polled.AccountName())
+
+	// 二次 poll：会话已消费 → 404。
+	_, perr = svc.PollLogin(result.LoginID)
+	require.Equal(t, http.StatusNotFound, infraerrors.Code(perr))
+
+	// 监听必须随会话释放：再发起一次登录仍能拿到监听就绪的新会话（端口池不泄漏）。
+	again, aerr := svc.StartLogin(context.Background(), "cn", "", nil)
+	require.NoError(t, aerr)
+	require.Greater(t, again.CallbackPort, 0)
+}
+
+// 浏览器的 favicon/资源探测会把无 query 的 GET 打到回调端口。这类请求绝不能
+// 触发 HandleCallback（否则 setCallbackPollErr 会把已换到的凭据打回失败态，
+// 用户侧就报「pasted URL carries no query parameters」）。
+func TestTraeAutoCallback_StrayRequestsDoNotClobberResult(t *testing.T) {
+	guidance := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTraeLoginJSON(w, http.StatusOK, `{"ResponseMetadata":{},"Result":{"LoginHost":"www.trae.cn"}}`)
+	}))
+	defer guidance.Close()
+	exchange := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case traeAuthCodeExchangePath:
+			writeTraeLoginJSON(w, http.StatusOK, `{"Result":{"AccessToken":"AT-STRAY","RefreshToken":"RT-STRAY","TokenExpireAt":1799999999000,"RefreshExpireAt":1899999999000}}`)
+		case traeGetUserInfo:
+			writeTraeLoginJSON(w, http.StatusOK, `{"Result":{"UserID":"7000000000000000001","ScreenName":"StrayUser"}}`)
+		default:
+			writeTraeLoginJSON(w, http.StatusNotFound, `{}`)
+		}
+	}))
+	defer exchange.Close()
+	withTraeLoginEndpoints(t, guidance.URL, exchange.URL)
+
+	svc, _ := newTraeLoginTestService(passthroughHandler)
+	result, err := svc.StartLogin(context.Background(), "cn", "", nil)
+	require.NoError(t, err)
+	require.Greater(t, result.CallbackPort, 0)
+	base := fmt.Sprintf("http://127.0.0.1:%d", result.CallbackPort)
+
+	// 真正的回跳先换票成功。
+	callback := traeRealCallbackURL(t, base, traeSessionTraceID(t, svc, result.LoginID), time.Now().Add(9*time.Minute).UnixMilli())
+	resp, gerr := http.Get(callback)
+	require.NoError(t, gerr)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+
+	// 浏览器结果页的杂散请求：favicon（无 query）、根路径、错误 path —— 全部不得改会话。
+	for _, path := range []string{"/favicon.ico", "/", "/authorize"} {
+		r, e := http.Get(base + path)
+		require.NoError(t, e)
+		_ = r.Body.Close()
+	}
+
+	polled, perr := svc.PollLogin(result.LoginID)
+	require.NoError(t, perr, "杂散请求不得把成功会话改成失败终态")
+	require.Equal(t, "completed", polled.Status)
+	require.Equal(t, "AT-STRAY", polled.Credentials.AccessToken)
+}
+
+func TestTraeAutoCallback_TraceMismatchAndExchangeFailure(t *testing.T) {
+	guidance := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTraeLoginJSON(w, http.StatusOK, `{"ResponseMetadata":{},"Result":{"LoginHost":"www.trae.cn"}}`)
+	}))
+	defer guidance.Close()
+	// 换票端点恒 500：驱动 completeLogin 失败 → 会话置终态 PollErr。
+	exchange := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTraeLoginJSON(w, http.StatusInternalServerError, `{"ResponseMetadata":{"Error":{"Code":"500"}}}`)
+	}))
+	defer exchange.Close()
+	withTraeLoginEndpoints(t, guidance.URL, exchange.URL)
+
+	svc, _ := newTraeLoginTestService(passthroughHandler)
+	result, err := svc.StartLogin(context.Background(), "cn", "", nil)
+	require.NoError(t, err)
+	require.Greater(t, result.CallbackPort, 0)
+
+	// 别的会话的回跳（traceID 不匹配）：403 拒绝，且不得污染本会话终态。
+	foreign := traeRealCallbackURL(t, fmt.Sprintf("http://127.0.0.1:%d", result.CallbackPort),
+		"some-other-session-trace", time.Now().Add(9*time.Minute).UnixMilli())
+	fresp, ferr := http.Get(foreign)
+	require.NoError(t, ferr)
+	require.Equal(t, http.StatusForbidden, fresp.StatusCode)
+	_ = fresp.Body.Close()
+	stillPending, perr := svc.PollLogin(result.LoginID)
+	require.NoError(t, perr)
+	require.Equal(t, "pending", stillPending.Status, "他会话回跳被拒后本会话必须保持 pending")
+
+	// 本会话回跳但换票失败：回调 502，会话置终态错误，poll 直接上抛（前端转粘贴兜底）。
+	mine := traeRealCallbackURL(t, fmt.Sprintf("http://127.0.0.1:%d", result.CallbackPort),
+		traeSessionTraceID(t, svc, result.LoginID),
+		time.Now().Add(9*time.Minute).UnixMilli())
+	mresp, merr := http.Get(mine)
+	require.NoError(t, merr)
+	require.Equal(t, http.StatusBadGateway, mresp.StatusCode)
+	_ = mresp.Body.Close()
+
+	_, perr = svc.PollLogin(result.LoginID)
+	require.Error(t, perr, "换票失败必须以终态错误上抛，而不是让前端空转到超时")
 }
 
 func TestTraeLoginDeviceIDAndPortShape(t *testing.T) {

@@ -538,7 +538,7 @@ export interface PaginationConfig {
 
 // ==================== API Key & Group Types ====================
 
-export type GroupPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'workbuddy' | 'qoder' | 'trae' | 'composite'
+export type GroupPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'workbuddy' | 'qoder' | 'trae' | 'joycode' | 'deveco' | 'composite'
 
 export type VideoModelPrices = Record<string, Record<string, number>>
 
@@ -929,7 +929,7 @@ export interface UpdateGroupRequest {
 
 // ==================== Account & Proxy Types ====================
 
-export type AccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'workbuddy' | 'qoder' | 'trae'
+export type AccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'opencode_go' | 'workbuddy' | 'qoder' | 'trae' | 'doubao' | 'joycode' | 'deveco'
 export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
 export type OAuthAddMethod = 'oauth' | 'setup-token'
 export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
@@ -1168,6 +1168,24 @@ export interface OllamaCloudUsageSettings {
   debounce_minutes: number
 }
 
+/** 豆包工作额度快照（后端 GET /admin/doubao/accounts/:id/credits 落 extra.doubao_credits）。 */
+export interface DoubaoCreditsSnapshot {
+  total_amount?: number
+  checked_in_today?: boolean
+  continuous_days?: number
+  last_checkin_date?: string
+  checked_at?: string
+  today_checkin_status?: 'ok' | 'already' | 'fail' | 'skipped'
+}
+
+/** 豆包工作今日签到快照（后端落 extra.doubao_checkin，仅当日有效）。 */
+export interface DoubaoCheckinSnapshot {
+  date?: string
+  status?: 'ok' | 'already' | 'fail' | 'skipped'
+  claimed_amount?: number
+  checked_at?: string
+}
+
 export interface Account {
   id: number
   name: string
@@ -1188,6 +1206,8 @@ export interface Account {
     upstream_billing_probe_enabled?: boolean
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
+    doubao_credits?: DoubaoCreditsSnapshot
+    doubao_checkin?: DoubaoCheckinSnapshot
     codex_reset_credit_snapshot?: {
       available_count?: number
       credits?: { expires_at?: string }[]

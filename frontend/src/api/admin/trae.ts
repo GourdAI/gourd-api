@@ -108,11 +108,13 @@ export interface TraeExchangeResult {
 }
 
 /**
- * 浏览器登录会话（auth-url 响应）。与 Qoder 的关键差异：Trae 授权页把回调限定为
- * `http://127.0.0.1:<port>/authorize`（上游正则硬校验），而回跳是**浏览器**执行的，
- * 127.0.0.1 指向用户自己的机器、与后端部署在哪无关，故后端永远收不到回调、也没有
- * 任何服务端轮询接口——必须由用户把浏览器地址栏整串粘回再换票。
- * 推论：远程/容器部署下粘贴路径照常可用（不需要服务器可达的回调地址）。
+ * 浏览器登录会话（auth-url 响应）。回调回收有两条路（对齐 JoyCode 免粘贴范式）：
+ *  A. 自动回调（callback_port>0）：授权 URL 的 auth_callback_url 指向部署侧从端口池
+ *     39200-39299 启动的临时监听；浏览器回跳 http://127.0.0.1:<port>/authorize?...
+ *     经 docker 127.0.0.1 端口映射进容器被截获换票，前端轮询 poll 拿凭据自动回填。
+ *  B. 粘贴兜底（needs_paste 恒为 true）：Trae 授权页把回调限定为 127.0.0.1（上游前端
+ *     正则硬校验）——从另一台机器访问管理台时回跳落在浏览器本机，服务端收不到，
+ *     用户把地址栏整串复制回来（submit）即可，粘贴路径照常可用。
  */
 export interface TraeAuthUrlResult {
   login_id: string
@@ -129,13 +131,15 @@ export interface TraeAuthUrlResult {
   device_id?: string
   machine_id?: string
   needs_paste: boolean
+  /** >0 表示自动回调监听已就绪：前端据此走「轮询等凭据自动回填」；0 = 只能粘贴兜底。 */
+  callback_port?: number
 }
 
-/** 提交回调地址后的换票结果（credentials 为 snake_case，键可能缺省）。 */
+/** poll / submit 的返回（poll 在 pending 阶段只有 status，credentials 缺省）。 */
 export interface TraeLoginSubmitResult {
-  status: 'completed'
-  credentials: Record<string, string>
-  account_name: string
+  status: 'completed' | 'pending'
+  credentials?: Record<string, string>
+  account_name?: string
 }
 
 /** 发起浏览器登录（生成授权链接与会话）。 */
@@ -165,6 +169,17 @@ export async function submitTraeOAuthCallback(payload: {
   callback_url: string
 }): Promise<TraeLoginSubmitResult> {
   const { data } = await apiClient.post<TraeLoginSubmitResult>('/admin/trae/oauth/submit', payload)
+  return data
+}
+
+/**
+ * 轮询自动回调结果（前端每 ~2.5s 调一次）：status=completed 时一次性返回凭据；
+ * pending 表示用户尚未完成浏览器登录；404/410 表示会话已结束（调用方应停轮询）。
+ */
+export async function pollTraeOAuthLogin(payload: {
+  login_id: string
+}): Promise<TraeLoginSubmitResult> {
+  const { data } = await apiClient.post<TraeLoginSubmitResult>('/admin/trae/oauth/poll', payload)
   return data
 }
 
@@ -210,5 +225,6 @@ export default {
   exchangeTraeToken,
   startTraeOAuthLogin,
   submitTraeOAuthCallback,
+  pollTraeOAuthLogin,
   cancelTraeOAuthLogin,
 }

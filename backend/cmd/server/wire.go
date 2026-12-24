@@ -102,6 +102,7 @@ func provideCleanup(
 	workBuddyTasks *service.WorkBuddyTasksService,
 	qoderCheckin *service.QoderCheckinService,
 	traeCheckin *service.TraeCheckinService,
+	doubaoCheckinService *service.DoubaoCheckinService,
 	codexVersionSync *service.OpenAICodexVersionSyncService,
 	proxyExpiry *service.ProxyExpiryService,
 	subscriptionExpiry *service.SubscriptionExpiryService,
@@ -293,6 +294,12 @@ func provideCleanup(
 			{"TraeCheckinService", func() error {
 				if traeCheckin != nil {
 					traeCheckin.Stop()
+				}
+				return nil
+			}},
+			{"DoubaoCheckinService", func() error {
+				if doubaoCheckinService != nil {
+					doubaoCheckinService.Stop()
 				}
 				return nil
 			}},

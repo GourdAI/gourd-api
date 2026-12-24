@@ -9,6 +9,7 @@ const {
   exchangeTraeTokenMock,
   startTraeOAuthLoginMock,
   submitTraeOAuthCallbackMock,
+  pollTraeOAuthLoginMock,
   cancelTraeOAuthLoginMock,
 } = vi.hoisted(() => ({
   createAccountMock: vi.fn(),
@@ -17,6 +18,7 @@ const {
   exchangeTraeTokenMock: vi.fn(),
   startTraeOAuthLoginMock: vi.fn(),
   submitTraeOAuthCallbackMock: vi.fn(),
+  pollTraeOAuthLoginMock: vi.fn(),
   cancelTraeOAuthLoginMock: vi.fn(),
 }))
 
@@ -60,6 +62,7 @@ vi.mock('@/api/admin', () => ({
       checkinTraeAccount: vi.fn(),
       startTraeOAuthLogin: startTraeOAuthLoginMock,
       submitTraeOAuthCallback: submitTraeOAuthCallbackMock,
+      pollTraeOAuthLogin: pollTraeOAuthLoginMock,
       cancelTraeOAuthLogin: cancelTraeOAuthLoginMock,
     },
   },
@@ -119,6 +122,8 @@ describe('CreateAccountModal Trae', () => {
     exchangeTraeTokenMock.mockReset()
     startTraeOAuthLoginMock.mockReset()
     submitTraeOAuthCallbackMock.mockReset()
+    // 默认无自动回调（callback_port 缺省=0）→ 粘贴兜底路径；自动路径单独用例覆盖。
+    pollTraeOAuthLoginMock.mockReset().mockResolvedValue({ status: 'pending' })
     cancelTraeOAuthLoginMock.mockReset().mockResolvedValue(undefined)
   })
 
@@ -257,9 +262,9 @@ describe('CreateAccountModal Trae', () => {
     expect(wrapper.get<HTMLInputElement>('[data-testid="trae-oauth-url"]').element.value).toBe(
       'https://grow.dev/authorize?state=abc'
     )
-    // 降级可点链接 + 倒计时 + 粘贴框 + 提交按钮均可见
+    // 降级可点链接 + 倒计时 + 粘贴框 + 提交按钮均可见（callback_port=0 → 粘贴兜底路径）
     expect(wrapper.find('[data-testid="trae-oauth-open"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="trae-oauth-countdown"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="trae-oauth-countdown-fallback"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="trae-oauth-callback"]').exists()).toBe(true)
 
     const submit = wrapper.get<HTMLButtonElement>('[data-testid="trae-oauth-submit"]')
@@ -322,6 +327,67 @@ describe('CreateAccountModal Trae', () => {
       device_public_key: 'pk-9',
       expires_at: 1893456000,
     })
+
+    openSpy.mockRestore()
+  })
+
+  it('shows the auto-wait block and auto-fills credentials when the callback listener is ready', async () => {
+    // callback_port>0：自动回调监听就绪 → 主路径是轮询自动回填，粘贴入口折叠为兜底
+    startTraeOAuthLoginMock.mockResolvedValue({
+      login_id: 'lid-auto',
+      login_url: 'https://grow.dev/authorize?state=auto',
+      callback_url_prefix: 'http://127.0.0.1:53491/authorize',
+      expires_at: Math.floor(Date.now() / 1000) + 900,
+      needs_paste: true,
+      callback_port: 53491,
+    })
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue({ opener: {} } as unknown as Window)
+    const wrapper = mountModal()
+    await flushPromises()
+    await selectTrae(wrapper)
+
+    await wrapper.get('[data-testid="trae-oauth-login"]').trigger('click')
+    await flushPromises()
+
+    // 自动等待块 + 倒计时可见；粘贴框默认折叠，只留「手动兜底」入口
+    expect(wrapper.find('[data-testid="trae-oauth-autowait"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="trae-oauth-countdown"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="trae-oauth-callback"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="trae-oauth-fallback-toggle"]').exists()).toBe(true)
+    expect(pollTraeOAuthLoginMock).not.toHaveBeenCalled()
+
+    // 轮询拿到凭据 → 自动回填表单（免粘贴主路径）
+    pollTraeOAuthLoginMock.mockResolvedValue({
+      status: 'completed',
+      credentials: {
+        access_token: 'at-auto',
+        refresh_token: 'rt-auto',
+        uid: 'u-auto',
+        device_id: 'd-auto',
+        machine_id: 'm-auto',
+        expires_at: '1893456000',
+      },
+      account_name: 'auto-user',
+    })
+    await vi.waitFor(
+      () => {
+        expect(pollTraeOAuthLoginMock).toHaveBeenCalledWith({ login_id: 'lid-auto' })
+      },
+      { timeout: 5000, interval: 100 },
+    )
+    await vi.waitFor(
+      () => {
+        expect(wrapper.get<HTMLInputElement>('[data-testid="trae-access-token"]').element.value).toBe(
+          'at-auto',
+        )
+        expect(showSuccessMock).toHaveBeenCalledWith('admin.accounts.trae.oauth.success')
+      },
+      { timeout: 5000, interval: 100 },
+    )
+    // 自动完成后不再轮询：停表停轮询，等待转圈收起（凭据回填即主路径达成）
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    expect(pollTraeOAuthLoginMock).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="trae-oauth-autowait"]').exists()).toBe(false)
 
     openSpy.mockRestore()
   })

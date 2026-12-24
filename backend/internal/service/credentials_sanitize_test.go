@@ -48,3 +48,16 @@ func TestSanitizeStoredCredentials_AlwaysStripsCookie(t *testing.T) {
 func TestSanitizeStoredCredentials_NilSafe(t *testing.T) {
 	require.Nil(t, SanitizeStoredCredentials(PlatformGrok, nil))
 }
+
+func TestSanitizeStoredCredentials_KeepsDoubaoSessionCookie(t *testing.T) {
+	// doubao 没有 OAuth token，会话 cookie 本身即账号凭据，必须落库。
+	creds := map[string]any{
+		"cookie":    "sessionid=abc; sid_tt=def",
+		"sessionid": "abc",
+		"password":  "x",
+	}
+	out := SanitizeStoredCredentials(PlatformDoubao, creds)
+	require.Equal(t, "sessionid=abc; sid_tt=def", out["cookie"])
+	require.Equal(t, "abc", out["sessionid"])
+	require.NotContains(t, out, "password")
+}

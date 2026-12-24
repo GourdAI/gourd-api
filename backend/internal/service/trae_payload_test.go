@@ -89,6 +89,52 @@ func TestTraeChatAttemptsPrimaryChannelShape(t *testing.T) {
 	require.NotContains(t, primary, "service_tier")
 }
 
+// TestTraeChatAttemptsPreservesCacheFields 防回归护栏（2026-11-26 请求体链路排查）。
+//
+// 用户质疑「是不是构造请求体时把缓存字段弄丢了」。实测结论：主通道构造层
+// （buildTraeLLMUtilsChatBody → normalizeTraeChatRequest → normalizeTraeMessageContent）
+// 是 map 原样透传，不剥任何缓存字段；真正丢 cache_control 断点的是上游
+// apicompat.AnthropicToChatCompletionsRequest（/v1/messages 转 CC 时把 system
+// blocks 拍平成纯文本）。虽然补回这些字段目前仍不能让 Trae 上报缓存计数
+// （见 traeStableConversationID 勘误），但本层绝不能再用白名单重建 body 二次丢失：
+// 一旦上游恢复按 cache_control/prompt_cache_key 分缓存池，这里丢了就永远命中不了。
+func TestTraeChatAttemptsPreservesCacheFields(t *testing.T) {
+	t.Parallel()
+	body := traeCCBody(t, `{
+		"model": "glm-5.2",
+		"prompt_cache_key": "session-abc-123",
+		"messages": [
+			{"role":"system","content":[
+				{"type":"text","text":"long stable prefix","cache_control":{"type":"ephemeral"}}
+			]},
+			{"role":"user","content":[
+				{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}
+			]}
+		]
+	}`)
+	attempts, err := traeChatAttempts(body, TraeCredentials{UID: "u1", AccessToken: "at"}, 7)
+	require.NoError(t, err)
+	primary := decodeAttempt(t, attempts[0].body)
+
+	// 顶层 prompt_cache_key 原样透传（客户端显式携带，不造也不删，与 WorkBuddy 同口径）。
+	require.Equal(t, "session-abc-123", primary["prompt_cache_key"],
+		"客户端显式携带的 prompt_cache_key 必须原样透传，不得被构造层剥掉")
+
+	// messages[].content[] 里的 cache_control 断点同样原样保留。
+	msgs := primary["messages"].([]any)
+	require.Len(t, msgs, 2)
+	sysParts := msgs[0].(map[string]any)["content"].([]any)
+	require.Len(t, sysParts, 1)
+	sysPart := sysParts[0].(map[string]any)
+	require.Equal(t, "text", sysPart["type"])
+	require.Equal(t, "long stable prefix", sysPart["text"])
+	require.Equal(t, map[string]any{"type": "ephemeral"}, sysPart["cache_control"],
+		"system 内容块上的 cache_control 断点不得被拍平/丢弃")
+	userParts := msgs[1].(map[string]any)["content"].([]any)
+	require.Equal(t, map[string]any{"type": "ephemeral"},
+		userParts[0].(map[string]any)["cache_control"])
+}
+
 func TestTraeChatAttemptsWithoutModelDropsConfigName(t *testing.T) {
 	t.Parallel()
 	body := traeCCBody(t, `{"messages":[{"role":"user","content":"hi"}]}`)

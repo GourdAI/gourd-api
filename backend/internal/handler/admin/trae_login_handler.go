@@ -2,14 +2,17 @@ package admin
 
 // trae_login_handler.go Trae 真 OAuth 登录的管理端点：
 //   - POST /api/v1/admin/trae/oauth/auth-url → 生成授权 URL（服务端保管 PKCE verifier）
+//   - POST /api/v1/admin/trae/oauth/poll     → 轮询自动回调结果（免粘贴，2026-12-13 新增）
 //   - POST /api/v1/admin/trae/oauth/submit   → 提交粘贴回来的回调 URL，换票并回传凭据
 //   - POST /api/v1/admin/trae/oauth/cancel   → 放弃一次登录会话
 //
-// 为什么没有轮询端点（与 qoder/workbuddy 的关键差异）：Trae 授权页把回调地址限定为
-// http://127.0.0.1:<port>/authorize（上游前端正则硬校验），而浏览器里的 127.0.0.1
-// 指向的是**管理员自己的机器**，与后端部署在哪无关——服务端永远收不到这个回调。
-// 因此登录结果只能由用户把地址栏整串复制回来（submit）；这也意味着**远程/容器
-// 部署下粘贴路径照样可用**，不需要服务器可达的回调地址。
+// 回调回收有两条路（对齐 JoyCode 免粘贴范式）：
+//  A. 自动回调（callback_port>0）：授权 URL 的 auth_callback_url 指向部署侧从端口池
+//     39200-39299 启动的临时监听；浏览器回跳 http://127.0.0.1:<port>/authorize?...
+//     经 docker 127.0.0.1 端口映射进容器被截获换票，前端轮询 poll 拿凭据自动回填。
+//  B. 粘贴兜底（任意部署位置可用）：Trae 授权页把回调限定为 127.0.0.1（上游前端正则
+//     硬校验）——从**另一台机器**访问管理台时回跳落在浏览器本机，服务端收不到，
+//     用户把地址栏整串复制回来（submit）即可，粘贴路径照常可用。
 //
 // 契约对齐 qoder_oauth_handler：成功 response.Success 包装，service 的 infraerrors
 // HTTP 码原样透传（会话不存在 404 / 已过期 410 / 上游故障 502）。
@@ -60,9 +63,14 @@ type traeAuthURLResponse struct {
 	// 传回复用（避免撞上游设备数上限 20401）。
 	DeviceID  string `json:"device_id"`
 	MachineID string `json:"machine_id"`
-	// NeedsPaste 恒为 true，显式告知前端「本平台无轮询，必须粘贴回调链接」，
-	// 避免前端照 qoder 范式挂一个永远 pending 的轮询器。
+	// NeedsPaste 恒为 true：粘贴兜底始终可用（远程访问管理台时回跳落在浏览器
+	// 本机，自动回调必然收不到，必须留手动出路）。
 	NeedsPaste bool `json:"needs_paste"`
+	// CallbackPort > 0 表示自动回调监听已就绪，前端据此走「轮询等凭据自动回填」；
+	// 为 0 时只能靠粘贴兜底。
+	CallbackPort int `json:"callback_port,omitempty"`
+	// AuthKey 是本次会话的回跳校验密钥（端口池上的会话绑定校验，回显供排查）。
+	AuthKey string `json:"auth_key,omitempty"`
 }
 
 type traeLoginSubmitResponse struct {
@@ -104,6 +112,35 @@ func (h *TraeLoginHandler) GenerateAuthURL(c *gin.Context) {
 		DeviceID:     result.DeviceID,
 		MachineID:    result.MachineID,
 		NeedsPaste:   true,
+		CallbackPort: result.CallbackPort,
+		AuthKey:      result.AuthKey,
+	})
+}
+
+// Poll 轮询自动回调结果（前端每 ~2.5s 调一次）：completed 回传凭据（一次性消费），
+// pending 表示用户尚未完成浏览器登录，404/410 表示会话已结束（前端停轮询）。
+// POST /api/v1/admin/trae/oauth/poll
+func (h *TraeLoginHandler) Poll(c *gin.Context) {
+	var req struct {
+		LoginID string `json:"login_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	result, err := h.loginService.PollLogin(req.LoginID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if result.Status != "completed" || result.Credentials == nil {
+		response.Success(c, gin.H{"status": result.Status})
+		return
+	}
+	response.Success(c, &traeLoginSubmitResponse{
+		Status:      result.Status,
+		Credentials: traeLoginCredentials(result.Credentials),
+		AccountName: result.AccountName(),
 	})
 }
 

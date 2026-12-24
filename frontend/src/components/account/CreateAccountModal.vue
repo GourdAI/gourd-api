@@ -267,6 +267,45 @@
             <PlatformIcon platform="trae" size="sm" />
             Trae
           </button>
+          <button
+            type="button"
+            @click="selectDoubaoPlatform()"
+            :class="[
+              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              form.platform === 'doubao'
+                ? 'bg-white text-amber-600 shadow-sm dark:bg-dark-600 dark:text-amber-400'
+                : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            <PlatformIcon platform="doubao" size="sm" />
+            {{ t('admin.accounts.platforms.doubao') }}
+          </button>
+          <button
+            type="button"
+            @click="selectJoycodePlatform()"
+            :class="[
+              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              form.platform === 'joycode'
+                ? 'bg-white text-red-600 shadow-sm dark:bg-dark-600 dark:text-red-400'
+                : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            <PlatformIcon platform="joycode" size="sm" />
+            {{ t('admin.accounts.platforms.joycode') }}
+          </button>
+          <button
+            type="button"
+            @click="selectDevEcoPlatform()"
+            :class="[
+              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              form.platform === 'deveco'
+                ? 'bg-white text-blue-600 shadow-sm dark:bg-dark-600 dark:text-blue-400'
+                : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            <PlatformIcon platform="deveco" size="sm" />
+            {{ t('admin.accounts.platforms.deveco') }}
+          </button>
         </div>
       </div>
 
@@ -1399,7 +1438,7 @@
       <!-- API Key input (only for apikey type, excluding Antigravity which has its own fields) -->
       <div v-if="form.type === 'apikey' && form.platform !== 'antigravity'" class="space-y-4">
         <!-- 非 Qoder：普通 base url 输入（多协议 adaptive 平台走下方分协议端点编辑器） -->
-        <div v-if="form.platform !== 'qoder' && (!isMultiProtocolPlatform || apiProtocol !== 'adaptive')">
+        <div v-if="form.platform !== 'qoder' && form.platform !== 'doubao' && (!isMultiProtocolPlatform || apiProtocol !== 'adaptive')">
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <input
             v-model="apiKeyBaseUrl"
@@ -1424,7 +1463,7 @@
           />
         </div>
         <!-- Qoder：base url 由下方 Qoder 专属区块（realm 联动）承载，此处不重复渲染 -->
-        <div v-else-if="form.platform !== 'qoder'">
+        <div v-else-if="form.platform !== 'qoder' && form.platform !== 'doubao'">
           <label class="input-label">{{ t('admin.accounts.cnProviders.apiProtocol.endpoints') }}</label>
           <div class="mt-2 space-y-3">
             <div v-for="item in cnAdaptiveProtocolOptions" :key="item.value">
@@ -1790,6 +1829,66 @@
             </div>
           </div>
         </template>
+        <!-- 豆包工作：扫码登录自动回填凭据；Cookie 也允许手工粘贴作为兜底 -->
+        <template v-if="form.platform === 'doubao'">
+          <div class="rounded-lg border border-amber-200 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-900/20">
+            <h4 class="font-medium text-amber-900 dark:text-amber-200">
+              {{ t('admin.accounts.doubao.title') }}
+            </h4>
+            <p class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+              {{ t('admin.accounts.doubao.qrHint') }}
+            </p>
+            <button
+              type="button"
+              class="mt-3 rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-amber-700"
+              data-testid="doubao-qr-login"
+              @click="showDoubaoQR = true"
+            >
+              {{ t('admin.accounts.doubao.qrLogin') }}
+            </button>
+          </div>
+          <!-- 只读：扫码成功后脱敏展示 cookie，仅暴露 sessionid 暗示 -->
+          <div v-if="doubaoCookie.trim()">
+            <label class="input-label">{{ t('admin.accounts.doubao.cookie') }}</label>
+            <input
+              :value="doubaoCookieMasked"
+              type="text"
+              readonly
+              class="input font-mono"
+              data-testid="doubao-cookie-masked"
+            />
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.doubao.sessionid') }}</label>
+            <input
+              :value="doubaoSessionid"
+              type="text"
+              readonly
+              class="input font-mono"
+              data-testid="doubao-sessionid"
+            />
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.doubao.uid') }}</label>
+            <input
+              :value="doubaoUid"
+              type="text"
+              readonly
+              class="input font-mono"
+              data-testid="doubao-uid"
+            />
+          </div>
+          <!-- 兜底：手动填 cookie（留空=沿用扫码回填值 / 编辑态沿用现有凭据） -->
+          <div>
+            <label class="input-label">{{ t('admin.accounts.doubao.cookie') }}</label>
+            <input
+              v-model="doubaoCookieManual"
+              type="password"
+              class="input font-mono"
+              data-testid="doubao-cookie-manual"
+            />
+          </div>
+        </template>
         <!-- Trae：双域固定协议凭据（access_token / refresh_token 至少填一个；留空的密钥字段沿用现有值） -->
         <template v-else-if="form.platform === 'trae'">
           <div>
@@ -1801,7 +1900,7 @@
             </select>
             <p class="input-hint">{{ t('admin.accounts.trae.realm.hint') }}</p>
           </div>
-          <!-- Trae 浏览器登录：新标签授权 → 粘回地址栏整串 → 提交换票（回调只打本机，后端收不到，故无轮询） -->
+          <!-- Trae 浏览器登录：新标签授权；callback_port>0 时轮询自动收凭据（免粘贴），粘贴兜底保留 -->
           <div
             class="rounded-lg border border-cyan-200 bg-cyan-50 p-4 dark:border-cyan-700 dark:bg-cyan-900/20"
           >
@@ -1882,53 +1981,122 @@
                       {{ t('admin.accounts.trae.oauth.copy') }}
                     </button>
                   </div>
-                  <!-- 回调只打到用户本机端口（没人监听），页面报「无法访问此网站」属正常现象 -->
-                  <p class="text-xs text-cyan-700 dark:text-cyan-300">
-                    {{ t('admin.accounts.trae.oauth.unreachableNote') }}
-                  </p>
-                  <div class="flex items-center justify-between gap-2">
-                    <label class="input-label mb-0">
-                      {{ t('admin.accounts.trae.oauth.callbackLabel') }}
-                    </label>
+                  <!-- 自动回调就绪：等待用户在浏览器完成登录，凭据自动回填（对齐 JoyCode 体验）。
+                       自动回调已确认失败（autoFailed）时不再显示转圈——否则用户会盯着一个
+                       永远不会结束的加载态。 -->
+                  <div
+                    v-if="
+                      traeOAuth.callbackPort.value > 0 &&
+                      !traeOAuth.autoCompleted.value &&
+                      !traeOAuth.autoFailed.value
+                    "
+                    class="flex items-center gap-2 rounded border border-blue-200 bg-blue-50 px-3 py-2 dark:border-blue-800 dark:bg-blue-900/20"
+                    data-testid="trae-oauth-autowait"
+                  >
+                    <svg
+                      class="h-4 w-4 shrink-0 animate-spin text-blue-600 dark:text-blue-400"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                    >
+                      <circle
+                        class="opacity-25"
+                        cx="12"
+                        cy="12"
+                        r="10"
+                        stroke="currentColor"
+                        stroke-width="4"
+                      ></circle>
+                      <path
+                        class="opacity-75"
+                        fill="currentColor"
+                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                      ></path>
+                    </svg>
+                    <p class="text-xs text-blue-700 dark:text-blue-300">
+                      {{ t('admin.accounts.trae.oauth.autoWaiting') }}
+                    </p>
                     <span
                       v-if="traeOAuth.sessionActive.value"
-                      class="font-mono text-xs text-cyan-700 dark:text-cyan-300"
+                      class="ml-auto font-mono text-xs text-cyan-700 dark:text-cyan-300"
                       data-testid="trae-oauth-countdown"
                     >
-                      {{ t('admin.accounts.trae.oauth.countdownLabel') }}
                       {{ traeOAuth.countdownText.value }}
                     </span>
                   </div>
-                  <textarea
-                    v-model="traeCallbackUrl"
-                    rows="3"
-                    class="input font-mono text-xs"
-                    data-testid="trae-oauth-callback"
-                    :placeholder="traeCallbackPlaceholder"
-                  ></textarea>
-                  <div class="flex items-center gap-2">
-                    <button
-                      type="button"
-                      class="btn btn-primary text-sm"
-                      data-testid="trae-oauth-submit"
-                      :disabled="!traeCallbackUrl.trim() || traeOAuth.submitting.value || traeOAuth.expired.value"
-                      @click="handleTraeOAuthSubmit"
-                    >
-                      {{
-                        traeOAuth.submitting.value
-                          ? t('admin.accounts.trae.oauth.submitting')
-                          : t('admin.accounts.trae.oauth.submit')
-                      }}
-                    </button>
-                    <button
-                      type="button"
-                      class="text-xs text-cyan-600 underline hover:text-cyan-700 dark:text-cyan-400"
-                      data-testid="trae-oauth-retry"
-                      @click="handleTraeOAuthLogin"
-                    >
-                      {{ t('admin.accounts.trae.oauth.restart') }}
-                    </button>
-                  </div>
+                  <!-- 兜底：自动回调未就绪 / 已确认失败 / 用户手动展开时显示粘贴入口。
+                       自动回调就绪时默认折叠（主路径是自动回填），但必须留手动出路：
+                       管理台从另一台机器访问时，授权页固定回跳浏览器本机 127.0.0.1，
+                       服务端永远收不到回调，不给出口用户会干转到会话过期。 -->
+                  <button
+                    v-if="
+                      traeOAuth.callbackPort.value > 0 &&
+                      !traeOAuth.autoCompleted.value &&
+                      !traeOAuth.autoFailed.value &&
+                      !traeOAuth.manualFallbackOpen.value
+                    "
+                    type="button"
+                    class="text-xs text-cyan-600 underline hover:text-cyan-700 dark:text-cyan-400"
+                    data-testid="trae-oauth-fallback-toggle"
+                    @click="traeOAuth.manualFallbackOpen.value = true"
+                  >
+                    {{ t('admin.accounts.trae.oauth.fallbackToggle') }}
+                  </button>
+                  <template
+                    v-if="
+                      !traeOAuth.autoCompleted.value &&
+                      (traeOAuth.callbackPort.value <= 0 ||
+                        traeOAuth.autoFailed.value ||
+                        traeOAuth.manualFallbackOpen.value)
+                    "
+                  >
+                    <!-- 回调只打到用户本机端口（没人监听），页面报「无法访问此网站」属正常现象 -->
+                    <p class="text-xs text-cyan-700 dark:text-cyan-300">
+                      {{ t('admin.accounts.trae.oauth.unreachableNote') }}
+                    </p>
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="input-label mb-0">
+                        {{ t('admin.accounts.trae.oauth.callbackLabel') }}
+                      </label>
+                      <span
+                        v-if="traeOAuth.sessionActive.value"
+                        class="font-mono text-xs text-cyan-700 dark:text-cyan-300"
+                        data-testid="trae-oauth-countdown-fallback"
+                      >
+                        {{ t('admin.accounts.trae.oauth.countdownLabel') }}
+                        {{ traeOAuth.countdownText.value }}
+                      </span>
+                    </div>
+                    <textarea
+                      v-model="traeCallbackUrl"
+                      rows="3"
+                      class="input font-mono text-xs"
+                      data-testid="trae-oauth-callback"
+                      :placeholder="traeCallbackPlaceholder"
+                    ></textarea>
+                    <div class="flex items-center gap-2">
+                      <button
+                        type="button"
+                        class="btn btn-primary text-sm"
+                        data-testid="trae-oauth-submit"
+                        :disabled="!traeCallbackUrl.trim() || traeOAuth.submitting.value || traeOAuth.expired.value"
+                        @click="handleTraeOAuthSubmit"
+                      >
+                        {{
+                          traeOAuth.submitting.value
+                            ? t('admin.accounts.trae.oauth.submitting')
+                            : t('admin.accounts.trae.oauth.submit')
+                        }}
+                      </button>
+                      <button
+                        type="button"
+                        class="text-xs text-cyan-600 underline hover:text-cyan-700 dark:text-cyan-400"
+                        data-testid="trae-oauth-retry"
+                        @click="handleTraeOAuthLogin"
+                      >
+                        {{ t('admin.accounts.trae.oauth.restart') }}
+                      </button>
+                    </div>
+                  </template>
                   <p
                     v-if="traeOAuthMessage"
                     class="text-xs"
@@ -1940,6 +2108,15 @@
                     data-testid="trae-oauth-status"
                   >
                     {{ traeOAuthMessage }}
+                  </p>
+                  <!-- 轮询阶段产生的错误（回调换票被拒等）只写在 composable 的 error 里，
+                       不经过 traeOAuthMessage；不显式渲染用户就看不到失败原因。 -->
+                  <p
+                    v-else-if="traeOAuth.error.value"
+                    class="text-xs text-amber-600 dark:text-amber-400"
+                    data-testid="trae-oauth-poll-error"
+                  >
+                    {{ traeOAuth.error.value }}
                   </p>
                 </div>
               </div>
@@ -2039,6 +2216,398 @@
             <p class="input-hint">{{ t('admin.accounts.trae.billingBaseUrlHint') }}</p>
           </div>
         </template>
+        <!-- JoyCode：浏览器登录授权自动回填 ptKey；也允许手工粘贴作为兜底 -->
+        <template v-else-if="form.platform === 'joycode'">
+          <div class="rounded-lg border border-red-200 bg-red-50 p-4 dark:border-red-700 dark:bg-red-900/20">
+            <div class="flex items-start gap-3">
+              <div class="flex-1">
+                <h4 class="font-medium text-red-900 dark:text-red-200">
+                  {{ t('admin.accounts.joycode.oauth.title') }}
+                </h4>
+                <p class="mt-1 text-xs text-red-700 dark:text-red-300">
+                  {{ t('admin.accounts.joycode.oauth.steps') }}
+                </p>
+
+                <button
+                  v-if="!joycodeOAuthUrl"
+                  type="button"
+                  class="btn btn-primary mt-3 text-sm"
+                  data-testid="joycode-oauth-login"
+                  :disabled="joycodeOAuth.loading.value"
+                  @click="handleJoycodeOAuthLogin"
+                >
+                  <svg
+                    v-if="joycodeOAuth.loading.value"
+                    class="-ml-1 mr-2 h-4 w-4 animate-spin"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                  >
+                    <circle
+                      class="opacity-25"
+                      cx="12"
+                      cy="12"
+                      r="10"
+                      stroke="currentColor"
+                      stroke-width="4"
+                    ></circle>
+                    <path
+                      class="opacity-75"
+                      fill="currentColor"
+                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                    ></path>
+                  </svg>
+                  <Icon v-else name="link" size="sm" class="mr-2" />
+                  {{
+                    joycodeOAuth.loading.value
+                      ? t('admin.accounts.joycode.oauth.generating')
+                      : t('admin.accounts.joycode.oauth.login')
+                  }}
+                </button>
+
+                <div v-else class="mt-3 space-y-2">
+                  <div class="flex items-center gap-2">
+                    <input
+                      :value="joycodeOAuthUrl"
+                      readonly
+                      type="text"
+                      class="input min-w-0 flex-1 bg-white font-mono text-xs dark:bg-dark-700"
+                      data-testid="joycode-oauth-url"
+                    />
+                    <a
+                      :href="joycodeOAuthUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-secondary text-sm"
+                      data-testid="joycode-oauth-open"
+                    >
+                      {{ t('admin.accounts.joycode.oauth.openLink') }}
+                    </a>
+                  </div>
+                  <!-- 自动回调就绪：等待用户在浏览器完成登录，凭据自动回填（对齐 WorkBuddy 体验）。
+                       自动回调已确认失败（autoFailed）时不再显示转圈——否则用户会盯着一个
+                       永远不会结束的加载态。 -->
+                  <div
+                    v-if="joycodeOAuth.callbackPort.value > 0 && !joycodeOAuth.autoCompleted.value && !joycodeOAuth.autoFailed.value"
+                    class="flex items-center gap-2 rounded border border-blue-200 bg-blue-50 px-3 py-2 dark:border-blue-800 dark:bg-blue-900/20"
+                    data-testid="joycode-oauth-autowait"
+                  >
+                    <svg class="h-4 w-4 shrink-0 animate-spin text-blue-600 dark:text-blue-400" fill="none" viewBox="0 0 24 24">
+                      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <p class="text-xs text-blue-700 dark:text-blue-300">
+                      {{ t('admin.accounts.joycode.oauth.autoWaiting') }}
+                    </p>
+                    <span
+                      v-if="joycodeOAuth.sessionActive.value"
+                      class="ml-auto font-mono text-xs text-red-700 dark:text-red-300"
+                      data-testid="joycode-oauth-countdown"
+                    >
+                      {{ joycodeOAuth.countdownText.value }}
+                    </span>
+                  </div>
+                  <!-- 兜底：自动回调未就绪 / 已确认失败 / 用户手动展开时显示粘贴入口。
+                       自动回调就绪时默认折叠（主路径是自动回填），但必须留手动出路：
+                       管理台从另一台机器访问时，门户固定回跳浏览器本机 127.0.0.1，
+                       服务端永远收不到回调，不给出口用户会干转到会话过期。 -->
+                  <button
+                    v-if="joycodeOAuth.callbackPort.value > 0 && !joycodeOAuth.autoCompleted.value && !joycodeOAuth.autoFailed.value && !joycodeOAuth.manualFallbackOpen.value"
+                    type="button"
+                    class="text-xs text-red-600 underline hover:text-red-700 dark:text-red-400"
+                    data-testid="joycode-oauth-fallback-toggle"
+                    @click="joycodeOAuth.manualFallbackOpen.value = true"
+                  >
+                    {{ t('admin.accounts.joycode.oauth.fallbackToggle') }}
+                  </button>
+                  <template
+                    v-if="
+                      !joycodeOAuth.autoCompleted.value &&
+                      (joycodeOAuth.callbackPort.value <= 0 ||
+                        joycodeOAuth.autoFailed.value ||
+                        joycodeOAuth.manualFallbackOpen.value)
+                    "
+                  >
+                    <p class="text-xs text-red-700 dark:text-red-300">
+                      {{ t('admin.accounts.joycode.oauth.unreachableNote') }}
+                    </p>
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="input-label mb-0">
+                        {{ t('admin.accounts.joycode.oauth.callbackLabel') }}
+                      </label>
+                      <span
+                        v-if="joycodeOAuth.sessionActive.value"
+                        class="font-mono text-xs text-red-700 dark:text-red-300"
+                        data-testid="joycode-oauth-countdown-fallback"
+                      >
+                        {{ t('admin.accounts.joycode.oauth.countdownLabel') }}
+                        {{ joycodeOAuth.countdownText.value }}
+                      </span>
+                    </div>
+                    <textarea
+                      v-model="joycodeCallbackUrl"
+                      rows="3"
+                      class="input font-mono text-xs"
+                      data-testid="joycode-oauth-callback"
+                      placeholder="http://127.0.0.1:xxxxx/?pt_key=..."
+                    ></textarea>
+                    <div class="flex items-center gap-2">
+                      <button
+                        type="button"
+                        class="btn btn-primary text-sm"
+                        data-testid="joycode-oauth-submit"
+                        :disabled="!joycodeCallbackUrl.trim() || joycodeOAuth.submitting.value || joycodeOAuth.expired.value"
+                        @click="handleJoycodeOAuthSubmit"
+                      >
+                        {{
+                          joycodeOAuth.submitting.value
+                            ? t('admin.accounts.joycode.oauth.submitting')
+                            : t('admin.accounts.joycode.oauth.submit')
+                        }}
+                      </button>
+                      <button
+                        type="button"
+                        class="text-xs text-red-600 underline hover:text-red-700 dark:text-red-400"
+                        data-testid="joycode-oauth-retry"
+                        @click="handleJoycodeOAuthLogin"
+                      >
+                        {{ t('admin.accounts.joycode.oauth.restart') }}
+                      </button>
+                    </div>
+                  </template>
+                  <p
+                    v-if="joycodeOAuthMessage"
+                    class="text-xs"
+                    :class="joycodeOAuthSucceeded ? 'text-green-600 dark:text-green-400' : 'text-amber-600 dark:text-amber-400'"
+                    data-testid="joycode-oauth-status"
+                  >
+                    {{ joycodeOAuthMessage }}
+                  </p>
+                  <!-- 轮询阶段产生的错误（凭据校验被拒等）只写在 composable 的 error 里，
+                       不经过 joycodeOAuthMessage；不显式渲染用户就看不到失败原因。 -->
+                  <p
+                    v-else-if="joycodeOAuth.error.value"
+                    class="text-xs text-amber-600 dark:text-amber-400"
+                    data-testid="joycode-oauth-poll-error"
+                  >
+                    {{ joycodeOAuth.error.value }}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.joycode.ptKey') }}</label>
+            <input
+              v-model="apiKeyValue"
+              type="password"
+              required
+              class="input font-mono"
+              data-testid="joycode-ptkey"
+              :placeholder="t('admin.accounts.joycode.ptKeyPlaceholder')"
+            />
+            <p v-if="apiKeyHint" class="input-hint">{{ apiKeyHint }}</p>
+          </div>
+        </template>
+        <template v-else-if="form.platform === 'deveco'">
+          <div class="rounded-lg border border-blue-200 bg-blue-50 p-4 dark:border-blue-700 dark:bg-blue-900/20">
+            <div class="flex items-start gap-3">
+              <div class="flex-1">
+                <h4 class="font-medium text-blue-900 dark:text-blue-200">
+                  {{ t('admin.accounts.deveco.oauth.title') }}
+                </h4>
+                <p class="mt-1 text-xs text-blue-700 dark:text-blue-300">
+                  {{ t('admin.accounts.deveco.oauth.steps') }}
+                </p>
+
+                <button
+                  v-if="!devecoOAuthUrl"
+                  type="button"
+                  class="btn btn-primary mt-3 text-sm"
+                  data-testid="deveco-oauth-login"
+                  :disabled="devecoOAuth.loading.value"
+                  @click="handleDevEcoOAuthLogin"
+                >
+                  <svg
+                    v-if="devecoOAuth.loading.value"
+                    class="-ml-1 mr-2 h-4 w-4 animate-spin"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                  >
+                    <circle
+                      class="opacity-25"
+                      cx="12"
+                      cy="12"
+                      r="10"
+                      stroke="currentColor"
+                      stroke-width="4"
+                    ></circle>
+                    <path
+                      class="opacity-75"
+                      fill="currentColor"
+                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                    ></path>
+                  </svg>
+                  <Icon v-else name="link" size="sm" class="mr-2" />
+                  {{
+                    devecoOAuth.loading.value
+                      ? t('admin.accounts.deveco.oauth.generating')
+                      : t('admin.accounts.deveco.oauth.login')
+                  }}
+                </button>
+
+                <div v-else class="mt-3 space-y-2">
+                  <div class="flex items-center gap-2">
+                    <input
+                      :value="devecoOAuthUrl"
+                      readonly
+                      type="text"
+                      class="input min-w-0 flex-1 bg-white font-mono text-xs dark:bg-dark-700"
+                      data-testid="deveco-oauth-url"
+                    />
+                    <a
+                      :href="devecoOAuthUrl"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn-secondary text-sm"
+                      data-testid="deveco-oauth-open"
+                    >
+                      {{ t('admin.accounts.deveco.oauth.openLink') }}
+                    </a>
+                  </div>
+                  <!-- 自动回调就绪：等待用户在浏览器完成登录，凭据自动回填（对齐 WorkBuddy 体验）。
+                       自动回调已确认失败（autoFailed）时不再显示转圈——否则用户会盯着一个
+                       永远不会结束的加载态。 -->
+                  <div
+                    v-if="devecoOAuth.callbackPort.value > 0 && !devecoOAuth.autoCompleted.value && !devecoOAuth.autoFailed.value"
+                    class="flex items-center gap-2 rounded border border-blue-200 bg-blue-50 px-3 py-2 dark:border-blue-800 dark:bg-blue-900/20"
+                    data-testid="deveco-oauth-autowait"
+                  >
+                    <svg class="h-4 w-4 shrink-0 animate-spin text-blue-600 dark:text-blue-400" fill="none" viewBox="0 0 24 24">
+                      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <p class="text-xs text-blue-700 dark:text-blue-300">
+                      {{ t('admin.accounts.deveco.oauth.autoWaiting') }}
+                    </p>
+                    <span
+                      v-if="devecoOAuth.sessionActive.value"
+                      class="ml-auto font-mono text-xs text-blue-700 dark:text-blue-300"
+                      data-testid="deveco-oauth-countdown"
+                    >
+                      {{ devecoOAuth.countdownText.value }}
+                    </span>
+                  </div>
+                  <!-- 兜底：自动回调未就绪 / 已确认失败 / 用户手动展开时显示粘贴入口。
+                       自动回调就绪时默认折叠（主路径是自动回填），但必须留手动出路：
+                       管理台从另一台机器访问时，门户固定回跳浏览器本机 127.0.0.1，
+                       服务端永远收不到回调，不给出口用户会干转到会话过期。 -->
+                  <button
+                    v-if="devecoOAuth.callbackPort.value > 0 && !devecoOAuth.autoCompleted.value && !devecoOAuth.autoFailed.value && !devecoOAuth.manualFallbackOpen.value"
+                    type="button"
+                    class="text-xs text-blue-600 underline hover:text-blue-700 dark:text-blue-400"
+                    data-testid="deveco-oauth-fallback-toggle"
+                    @click="devecoOAuth.manualFallbackOpen.value = true"
+                  >
+                    {{ t('admin.accounts.deveco.oauth.fallbackToggle') }}
+                  </button>
+                  <template
+                    v-if="
+                      !devecoOAuth.autoCompleted.value &&
+                      (devecoOAuth.callbackPort.value <= 0 ||
+                        devecoOAuth.autoFailed.value ||
+                        devecoOAuth.manualFallbackOpen.value)
+                    "
+                  >
+                    <p class="text-xs text-blue-700 dark:text-blue-300">
+                      {{ t('admin.accounts.deveco.oauth.unreachableNote') }}
+                    </p>
+                    <div class="flex items-center justify-between gap-2">
+                      <label class="input-label mb-0">
+                        {{ t('admin.accounts.deveco.oauth.callbackLabel') }}
+                      </label>
+                      <span
+                        v-if="devecoOAuth.sessionActive.value"
+                        class="font-mono text-xs text-blue-700 dark:text-blue-300"
+                        data-testid="deveco-oauth-countdown-fallback"
+                      >
+                        {{ t('admin.accounts.deveco.oauth.countdownLabel') }}
+                        {{ devecoOAuth.countdownText.value }}
+                      </span>
+                    </div>
+                    <textarea
+                      v-model="devecoCallbackUrl"
+                      rows="3"
+                      class="input font-mono text-xs"
+                      data-testid="deveco-oauth-callback"
+                      placeholder="http://127.0.0.1:xxxxx/?tempToken=..."
+                    ></textarea>
+                    <div class="flex items-center gap-2">
+                      <button
+                        type="button"
+                        class="btn btn-primary text-sm"
+                        data-testid="deveco-oauth-submit"
+                        :disabled="!devecoCallbackUrl.trim() || devecoOAuth.submitting.value || devecoOAuth.expired.value"
+                        @click="handleDevEcoOAuthSubmit"
+                      >
+                        {{
+                          devecoOAuth.submitting.value
+                            ? t('admin.accounts.deveco.oauth.submitting')
+                            : t('admin.accounts.deveco.oauth.submit')
+                        }}
+                      </button>
+                      <button
+                        type="button"
+                        class="text-xs text-blue-600 underline hover:text-blue-700 dark:text-blue-400"
+                        data-testid="deveco-oauth-retry"
+                        @click="handleDevEcoOAuthLogin"
+                      >
+                        {{ t('admin.accounts.deveco.oauth.restart') }}
+                      </button>
+                    </div>
+                  </template>
+                  <p
+                    v-if="devecoOAuthMessage"
+                    class="text-xs"
+                    :class="devecoOAuthSucceeded ? 'text-green-600 dark:text-green-400' : 'text-amber-600 dark:text-amber-400'"
+                    data-testid="deveco-oauth-status"
+                  >
+                    {{ devecoOAuthMessage }}
+                  </p>
+                  <!-- 轮询阶段产生的错误（凭据校验被拒等）只写在 composable 的 error 里，
+                       不经过 devecoOAuthMessage；不显式渲染用户就看不到失败原因。 -->
+                  <p
+                    v-else-if="devecoOAuth.error.value"
+                    class="text-xs text-amber-600 dark:text-amber-400"
+                    data-testid="deveco-oauth-poll-error"
+                  >
+                    {{ devecoOAuth.error.value }}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.deveco.accessToken') }}</label>
+            <input
+              v-model="apiKeyValue"
+              type="password"
+              class="input font-mono"
+              data-testid="deveco-access-token"
+              :placeholder="t('admin.accounts.deveco.accessTokenPlaceholder')"
+            />
+            <p v-if="apiKeyHint" class="input-hint">{{ apiKeyHint }}</p>
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.deveco.jwtToken') }}</label>
+            <input
+              v-model="devecoJwtToken"
+              type="password"
+              class="input font-mono"
+              data-testid="deveco-jwt-token"
+              :placeholder="t('admin.accounts.deveco.jwtTokenPlaceholder')"
+            />
+          </div>
+        </template>
         <div v-else-if="form.platform !== 'workbuddy'">
           <label class="input-label">{{ t('admin.accounts.apiKeyRequired') }}</label>
           <input
@@ -2052,9 +2621,9 @@
         </div>
 
         <!-- 上游倍率自动探测：全部 API-key 平台可用（所在区块已限定 apikey 类型）；
-             WorkBuddy / Qoder / Trae 凭据为 token 无 api_key，后端不具备探测资格，隐藏开关 -->
+             WorkBuddy / Qoder / Trae / 豆包工作 凭据无 api_key，后端不具备探测资格，隐藏开关 -->
         <div
-          v-if="form.platform !== 'workbuddy' && form.platform !== 'qoder' && form.platform !== 'trae'"
+          v-if="form.platform !== 'workbuddy' && form.platform !== 'qoder' && form.platform !== 'trae' && form.platform !== 'doubao'"
           class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
         >
           <div>
@@ -4187,7 +4756,7 @@
         <GroupSelector
           v-model="form.group_ids"
           :groups="groups"
-          :platform="form.platform"
+          :platform="form.platform === 'doubao' ? undefined : form.platform"
           :mixed-scheduling="mixedScheduling"
           data-tour="account-form-groups"
         />
@@ -4544,6 +5113,13 @@
     @confirm="handleMixedChannelConfirm"
     @cancel="handleMixedChannelCancel"
   />
+
+  <!-- 豆包工作扫码登录（自包含面板，确认后回填凭据） -->
+  <DoubaoQRLogin
+    :show="showDoubaoQR"
+    @close="showDoubaoQR = false"
+    @credentials="applyDoubaoCredentials"
+  />
 </template>
 
 <script setup lang="ts">
@@ -4576,6 +5152,8 @@ import { useWorkBuddyOAuth } from '@/composables/useWorkBuddyOAuth'
 import type { WorkBuddyTokenInfo } from '@/api/admin/workbuddy'
 import { useQoderOAuth } from '@/composables/useQoderOAuth'
 import { useTraeOAuth } from '@/composables/useTraeOAuth'
+import { useJoycodeOAuth } from '@/composables/useJoycodeOAuth'
+import { useDevEcoOAuth } from '@/composables/useDevEcoOAuth'
 import { useClipboard } from '@/composables/useClipboard'
 import type {
   Proxy,
@@ -4606,6 +5184,7 @@ import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
+import DoubaoQRLogin from '@/components/account/DoubaoQRLogin.vue'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import {
   applyAntigravityProjectID,
@@ -4615,6 +5194,7 @@ import {
   buildWorkbuddyCredentials,
   buildQoderCredentials,
   buildTraeCredentials,
+  buildDoubaoCredentials,
   cloneOpenCodeGoProtocolRules,
   cnSupportsNativeResponses,
   defaultCNAdaptiveBaseUrls,
@@ -4630,6 +5210,7 @@ import {
   validateHeaderOverrideRows,
   validateQoderCredentials,
   validateTraeCredentials,
+  validateDoubaoCredentials,
   validateWorkbuddyCredentials,
   QODER_REALM_OPTIONS,
   TRAE_REALM_OPTIONS,
@@ -4742,6 +5323,10 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
       return 'https://gateway.qoder.com.cn'
     case 'trae':
       return 'https://api.trae.cn'
+    case 'joycode':
+      return 'https://api-ai.jd.com'
+    case 'deveco':
+      return 'https://cn.devecostudio.huawei.com'
     default:
       return 'https://api.anthropic.com'
   }
@@ -4884,6 +5469,36 @@ const qoderNickname = ref('')
 const qoderOAuthUrl = computed(() => qoderOAuth.loginUrl.value)
 const qoderOAuthMessage = ref('')
 const qoderOAuthSucceeded = ref(false)
+// ── 豆包工作凭据字段（扫码登录自动回填；cookie 手工输入为兜底） ──
+const doubaoCookie = ref('')
+const doubaoCookieManual = ref('')
+const doubaoSessionid = ref('')
+const doubaoUid = ref('')
+const doubaoWebId = ref('')
+const doubaoTeaUuid = ref('')
+const showDoubaoQR = ref(false)
+/** 脱敏展示：只显示「已获取 • sessionid=xxxx」。后端/表单里仍保留完整 cookie。 */
+const doubaoCookieMasked = computed(() => {
+  if (!doubaoCookie.value.trim()) return ''
+  const sid = doubaoSessionid.value.trim()
+  return `${t('admin.accounts.doubao.loginSuccess')} • sessionid=${sid.slice(0, 4) || '****'}`
+})
+const applyDoubaoCredentials = (credentials: { cookie: string; sessionid: string; uid: string; web_id?: string; tea_uuid?: string }) => {
+  if (credentials.cookie) doubaoCookie.value = String(credentials.cookie)
+  if (credentials.sessionid) doubaoSessionid.value = String(credentials.sessionid)
+  if (credentials.uid) doubaoUid.value = String(credentials.uid)
+  // 扫码下发的真实 WebView 指纹必须原样保留，签到接口会优先使用。
+  if (credentials.web_id) doubaoWebId.value = String(credentials.web_id)
+  if (credentials.tea_uuid) doubaoTeaUuid.value = String(credentials.tea_uuid)
+  doubaoCookieManual.value = ''
+  appStore.showSuccess(t('admin.accounts.doubao.loginSuccess'))
+}
+// 切换豆包工作：强制 apikey 类型（凭据为 Cookie 会话，不走 api_key 表单）。
+function selectDoubaoPlatform() {
+  form.platform = 'doubao'
+  form.type = 'apikey'
+  accountCategory.value = 'apikey'
+}
 // ── Trae（字节 Trae IDE 代理）凭据字段 ──
 const traeAccessToken = ref('')
 const traeRefreshToken = ref('')
@@ -4906,6 +5521,20 @@ function selectTraePlatform() {
   traeRealm.value = 'cn'
   apiKeyBaseUrl.value = defaultTraeBaseUrl('cn')
 }
+// 切换 JoyCode（京东 JoyCode 代理）：强制 apikey 类型，base url 重置为 color 网关默认端点。
+function selectJoycodePlatform() {
+  form.platform = 'joycode'
+  form.type = 'apikey'
+  accountCategory.value = 'apikey'
+  apiKeyBaseUrl.value = 'https://api-ai.jd.com'
+}
+function selectDevEcoPlatform() {
+  form.platform = 'deveco'
+  form.type = 'apikey'
+  accountCategory.value = 'apikey'
+  apiKeyBaseUrl.value = 'https://cn.devecostudio.huawei.com'
+}
+
 // Trae 换票：成功则回填 access_token / refresh_token（后者必须覆盖旧值）与 uid。
 const handleTraeExchangeToken = async () => {
   if (traeExchangeLoading.value) return
@@ -4956,8 +5585,11 @@ const handleTraeExchangeToken = async () => {
     traeExchangeLoading.value = false
   }
 }
-// ── Trae 浏览器登录（真 OAuth：新标签授权 + 粘回回调地址换票，无轮询）──
-const traeOAuth = useTraeOAuth()
+// ── Trae 浏览器登录（新标签授权；callback_port>0 时轮询自动收凭据，免粘贴）──
+const traeOAuth = useTraeOAuth((credentials, accountName) => {
+  // 自动回调收齐（轮询拿到凭据）：直接回填，无需用户粘贴。
+  applyTraeOAuthCredentials(credentials, accountName)
+})
 const traeOAuthUrl = computed(() => traeOAuth.loginUrl.value)
 const traeOAuthMessage = ref('')
 const traeOAuthSucceeded = ref(false)
@@ -5078,6 +5710,173 @@ const handleTraeOAuthSubmit = async () => {
     return
   }
   applyTraeOAuthCredentials(result.credentials, result.accountName)
+}
+// ── JoyCode 浏览器登录（新标签授权；callback_port>0 时轮询自动收凭据，免粘贴）──
+const joycodeOAuth = useJoycodeOAuth((credentials) => {
+  // 自动回调收齐（轮询拿到凭据）：直接回填，无需用户粘贴。
+  applyJoycodeOAuthCredentials(credentials)
+})
+const joycodeOAuthUrl = computed(() => joycodeOAuth.loginUrl.value)
+const joycodeOAuthMessage = ref('')
+const joycodeOAuthSucceeded = ref(false)
+// 浏览器登录拿到的额外凭据（loginType / tenant / userId / base_url / realName…），
+// 提交时合并进 credentials（ptKey 由独立输入框承载）。
+const joycodeOAuthExtraCredentials = ref<Record<string, string>>({})
+const joycodeCallbackUrl = computed({
+  get: () => joycodeOAuth.pastedUrl.value,
+  set: (value: string) => {
+    joycodeOAuth.pastedUrl.value = value
+  }
+})
+const resetJoycodeOAuthState = () => {
+  joycodeOAuth.resetState()
+  joycodeOAuthMessage.value = ''
+  joycodeOAuthSucceeded.value = false
+  joycodeOAuthExtraCredentials.value = {}
+}
+// 由独立输入框承载的凭据键；不在此列表里的键一律当 extras 透传入库。
+const JOYCODE_OAUTH_MANAGED_KEYS: readonly string[] = ['ptKey']
+const applyJoycodeOAuthCredentials = (credentials: Record<string, string>) => {
+  // 自动回调在途时用户可能已关闭弹窗/切换平台：结果不得写回表单（resetForm
+  // 已清空），否则旧会话的 ptKey/extras 会混进下一次新建。与提交路径同口径。
+  if (!props.show || form.platform !== 'joycode') return
+  const next: Record<string, unknown> = { ...credentials }
+  if (next.ptKey) apiKeyValue.value = String(next.ptKey)
+  const extras: Record<string, string> = {}
+  for (const [key, value] of Object.entries(next)) {
+    if (JOYCODE_OAUTH_MANAGED_KEYS.includes(key)) continue
+    if (typeof value === 'string' && value.trim()) extras[key] = value
+  }
+  joycodeOAuthExtraCredentials.value = extras
+  // 账号名：仅在用户未填时自动回填（realName 优先）。
+  if (!form.name.trim()) {
+    const resolvedName = String(next.realName || '')
+    if (resolvedName) form.name = resolvedName
+  }
+  joycodeOAuthSucceeded.value = true
+  joycodeOAuthMessage.value = t('admin.accounts.joycode.oauth.success')
+  appStore.showSuccess(joycodeOAuthMessage.value)
+}
+// JoyCode 浏览器登录：申请官方登录地址 → 新标签打开（被拦截时降级展示可点链接）。
+const handleJoycodeOAuthLogin = async () => {
+  // in-flight guard：并发两个会话会互相覆盖 login_id。
+  if (joycodeOAuth.loading.value) return
+  joycodeOAuth.resetState()
+  joycodeOAuthMessage.value = ''
+  joycodeOAuthSucceeded.value = false
+  joycodeOAuthExtraCredentials.value = {}
+  const ok = await joycodeOAuth.startLogin()
+  // 关闭弹窗后不得再弹新标签页（用户已经放弃了这次登录）。
+  if (!ok || !props.show) return
+  if (joycodeOAuthUrl.value) {
+    // 不能把 noopener 写进 feature 串：规范要求此时 window.open 恒返回 null。
+    const opened = window.open(joycodeOAuthUrl.value, '_blank')
+    if (opened) {
+      opened.opener = null
+    } else {
+      joycodeOAuthMessage.value = t('admin.accounts.joycode.oauth.popupBlocked')
+    }
+  }
+}
+// 提交粘回的回调地址：后端据此提取 pt_key 并调 userInfo 校验（本机无监听、页面报错属正常）。
+const handleJoycodeOAuthSubmit = async () => {
+  joycodeOAuthMessage.value = ''
+  const result = await joycodeOAuth.submitCallback(joycodeCallbackUrl.value)
+  // 提交在途时用户关了弹窗：表单已被 resetForm 重置，结果不得再写回。
+  if (!props.show) return
+  if (!result) {
+    joycodeOAuthMessage.value =
+      joycodeOAuth.error.value || t('admin.accounts.joycode.oauth.submitFailed')
+    appStore.showError(joycodeOAuthMessage.value)
+    return
+  }
+  applyJoycodeOAuthCredentials(result.credentials)
+}
+
+const devecoOAuth = useDevEcoOAuth((credentials) => {
+  // 自动回调收齐（轮询拿到凭据）：直接回填，无需用户粘贴。
+  applyDevEcoOAuthCredentials(credentials)
+})
+const devecoOAuthUrl = computed(() => devecoOAuth.loginUrl.value)
+const devecoJwtToken = ref('')
+const devecoOAuthMessage = ref('')
+const devecoOAuthSucceeded = ref(false)
+// 浏览器登录拿到的额外凭据（loginType / tenant / userId / base_url / realName…），
+// 提交时合并进 credentials（accessToken 由独立输入框承载）。
+const devecoOAuthExtraCredentials = ref<Record<string, string>>({})
+const devecoCallbackUrl = computed({
+  get: () => devecoOAuth.pastedUrl.value,
+  set: (value: string) => {
+    devecoOAuth.pastedUrl.value = value
+  }
+})
+const resetDevEcoOAuthState = () => {
+  devecoOAuth.resetState()
+  devecoOAuthMessage.value = ''
+  devecoOAuthSucceeded.value = false
+  devecoOAuthExtraCredentials.value = {}
+  devecoJwtToken.value = ''
+}
+// 由独立输入框承载的凭据键；不在此列表里的键一律当 extras 透传入库。
+const DEVECO_OAUTH_MANAGED_KEYS: readonly string[] = ['accessToken', 'jwtToken']
+const applyDevEcoOAuthCredentials = (credentials: Record<string, unknown>) => {
+  // 自动回调在途时用户可能已关闭弹窗/切换平台：结果不得写回表单（resetForm
+  // 已清空），否则旧会话的 accessToken/extras 会混进下一次新建。与提交路径同口径。
+  if (!props.show || form.platform !== 'deveco') return
+  const next: Record<string, unknown> = { ...credentials }
+  if (next.accessToken) apiKeyValue.value = String(next.accessToken)
+  if (next.jwtToken) devecoJwtToken.value = String(next.jwtToken)
+  const extras: Record<string, string> = {}
+  for (const [key, value] of Object.entries(next)) {
+    if (DEVECO_OAUTH_MANAGED_KEYS.includes(key)) continue
+    if (typeof value === 'string' && value.trim()) extras[key] = value
+    // expires_at 由后端以毫秒 number 下发；后端 devecoParseEpochMillis 接受数字串。
+    if (typeof value === 'number' && Number.isFinite(value)) extras[key] = String(value)
+  }
+  devecoOAuthExtraCredentials.value = extras
+  // 账号名：仅在用户未填时自动回填（realName 优先）。
+  if (!form.name.trim()) {
+    const resolvedName = String(next.realName || '')
+    if (resolvedName) form.name = resolvedName
+  }
+  devecoOAuthSucceeded.value = true
+  devecoOAuthMessage.value = t('admin.accounts.deveco.oauth.success')
+  appStore.showSuccess(devecoOAuthMessage.value)
+}
+// JoyCode 浏览器登录：申请官方登录地址 → 新标签打开（被拦截时降级展示可点链接）。
+const handleDevEcoOAuthLogin = async () => {
+  // in-flight guard：并发两个会话会互相覆盖 login_id。
+  if (devecoOAuth.loading.value) return
+  devecoOAuth.resetState()
+  devecoOAuthMessage.value = ''
+  devecoOAuthSucceeded.value = false
+  devecoOAuthExtraCredentials.value = {}
+  const ok = await devecoOAuth.startLogin()
+  // 关闭弹窗后不得再弹新标签页（用户已经放弃了这次登录）。
+  if (!ok || !props.show) return
+  if (devecoOAuthUrl.value) {
+    // 不能把 noopener 写进 feature 串：规范要求此时 window.open 恒返回 null。
+    const opened = window.open(devecoOAuthUrl.value, '_blank')
+    if (opened) {
+      opened.opener = null
+    } else {
+      devecoOAuthMessage.value = t('admin.accounts.deveco.oauth.popupBlocked')
+    }
+  }
+}
+// 提交粘回的回调地址：后端据此提取 pt_key 并调 userInfo 校验（本机无监听、页面报错属正常）。
+const handleDevEcoOAuthSubmit = async () => {
+  devecoOAuthMessage.value = ''
+  const result = await devecoOAuth.submitCallback(devecoCallbackUrl.value)
+  // 提交在途时用户关了弹窗：表单已被 resetForm 重置，结果不得再写回。
+  if (!props.show) return
+  if (!result) {
+    devecoOAuthMessage.value =
+      devecoOAuth.error.value || t('admin.accounts.deveco.oauth.submitFailed')
+    appStore.showError(devecoOAuthMessage.value)
+    return
+  }
+  applyDevEcoOAuthCredentials(result.credentials)
 }
 // realm 切换时放弃当前会话（login_id 与 realm 绑定，粘回旧域链接会换错凭据）。
 watch(traeRealm, () => {
@@ -6097,6 +6896,18 @@ watch(
       void traeOAuth.cancelLogin()
       resetTraeOAuthState()
     }
+    // 切换离开 joycode 时同样放弃浏览器登录会话。
+    if (newPlatform !== 'joycode') {
+      void joycodeOAuth.cancelLogin()
+      resetJoycodeOAuthState()
+    }
+    if (newPlatform !== 'deveco') {
+      void devecoOAuth.cancelLogin()
+      resetDevEcoOAuthState()
+      // ptKey 复用通用 apiKeyValue 输入框：不清空会随平台切换残留，切到其它 apikey
+      // 平台后被当成 api_key 提交，造成凭据串号（ptKey 是登录态，等同密码）。
+      apiKeyValue.value = ''
+    }
     // Reset Trae fields when switching away
     if (newPlatform !== 'trae') {
       traeAccessToken.value = ''
@@ -6518,6 +7329,13 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
 
 // Methods
 const resetForm = () => {
+  // 关闭弹窗/重置表单必须先放弃进行中的浏览器登录会话（此时 form.platform
+  // 还是 joycode，平台切换 watcher 不会触发）：否则后端回调监听端口与前端
+  // 轮询/倒计时定时器要空挂到 10 分钟 TTL；残留 loginUrl 还会让下次打开时
+  // 「浏览器登录」按钮被隐藏（渲染条件 !joycodeOAuthUrl）。
+  void joycodeOAuth.cancelLogin()
+  void devecoOAuth.cancelLogin()
+  void traeOAuth.cancelLogin()
   step.value = 1
   form.name = ''
   form.notes = ''
@@ -6557,6 +7375,19 @@ const resetForm = () => {
   // 同时清掉浏览器登录态（loginUrl/粘贴框/extras）：残留会让下次打开显示旧授权
   // 链接与「已成功」提示，且旧账号的 device 凭据会被合并进新建账号。
   resetTraeOAuthState()
+  // JoyCode 浏览器登录态同理：残留会让下次打开显示旧授权链接，且旧账号的
+  // tenant/loginType 等凭据会被合并进新建账号。
+  resetJoycodeOAuthState()
+  resetDevEcoOAuthState()
+  // 豆包扫码回填的凭据同样必须清空：否则重建弹窗时残留旧 cookie/sessionid，
+  // 可跳过扫码直接创建第二个账号，造成凭据串号。
+  doubaoCookie.value = ''
+  doubaoCookieManual.value = ''
+  doubaoSessionid.value = ''
+  doubaoUid.value = ''
+  doubaoWebId.value = ''
+  doubaoTeaUuid.value = ''
+  showDoubaoQR.value = false
   adaptiveBaseUrls.value = { chat_completions: '', anthropic: '', responses: '' }
   apiKeyBaseUrl.value = 'https://api.anthropic.com'
   apiKeyValue.value = ''
@@ -6675,6 +7506,9 @@ onBeforeUnmount(() => {
   // Trae 浏览器登录：停倒计时定时器并放弃会话（失败静默）。
   traeOAuth.stopCountdown()
   void traeOAuth.cancelLogin()
+  // JoyCode 浏览器登录：同口径放弃会话，释放后端回调监听端口与本地定时器。
+  void joycodeOAuth.cancelLogin()
+  void devecoOAuth.cancelLogin()
 })
 
 const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined => {
@@ -7039,7 +7873,20 @@ const handleSubmit = async () => {
       appStore.showError(t('admin.accounts.trae.credentialsRequired'))
       return
     }
+  } else if (form.platform === 'deveco') {
+    if (!apiKeyValue.value.trim() && !devecoJwtToken.value.trim()) {
+      appStore.showError(t('admin.accounts.deveco.credentialsRequired'))
+      return
+    }
+  } else if (form.platform === 'doubao') {
+    // 豆包工作：cookie（扫码回填或手工粘贴）或 sessionid 至少一个
+    const cookie = doubaoCookie.value.trim() || doubaoCookieManual.value.trim()
+    if (!validateDoubaoCredentials(cookie, doubaoSessionid.value)) {
+      appStore.showError(t('admin.accounts.doubao.cookie'))
+      return
+    }
   } else if (!apiKeyValue.value.trim()) {
+    // JoyCode 等 apikey 平台：ptKey 存 api_key 字段（提交时复制进 credentials.ptKey）
     appStore.showError(t('admin.accounts.pleaseEnterApiKey'))
     return
   }
@@ -7058,7 +7905,11 @@ const handleSubmit = async () => {
               ? defaultQoderBaseUrl(qoderRealm.value)
               : form.platform === 'trae'
                 ? defaultTraeBaseUrl(traeRealm.value)
-                : 'https://api.anthropic.com'
+                : form.platform === 'joycode'
+                  ? 'https://api-ai.jd.com'
+                  : form.platform === 'deveco'
+                    ? 'https://cn.devecostudio.huawei.com'
+                    : 'https://api.anthropic.com'
 
   // Build credentials with optional model mapping
   const credentials: Record<string, unknown> = {
@@ -7093,6 +7944,15 @@ const handleSubmit = async () => {
         nickname: qoderNickname.value
       })
     )
+  } else if (form.platform === 'joycode') {
+    // JoyCode：浏览器登录回填的 loginType/tenant/userId/base_url 等 extras 先透传，
+    // 再由独立输入框的 ptKey 覆盖（手工粘贴场景 extras 为空，后端自动归一）。
+    Object.assign(credentials, joycodeOAuthExtraCredentials.value)
+  } else if (form.platform === 'deveco') {
+    // DevEco：浏览器登录回填的 jwtToken/accessToken/userId/userName 等 extras 透传，
+    // 独立输入框的 accessToken / jwtToken 在下方覆盖。
+    Object.assign(credentials, devecoOAuthExtraCredentials.value)
+    credentials.jwtToken = devecoJwtToken.value.trim()
   } else if (form.platform === 'trae') {
     // Trae：双域固定协议凭据（snake_case，与后端约定一致）
     Object.assign(
@@ -7113,8 +7973,29 @@ const handleSubmit = async () => {
         refreshExpiresAt: traeRefreshExpiresAt.value
       })
     )
+  } else if (form.platform === 'doubao') {
+    // 豆包工作：手工输入 cookie 兜底覆盖扫码回填值。
+    const cookie = doubaoCookieManual.value.trim() || doubaoCookie.value.trim()
+    Object.assign(
+      credentials,
+      buildDoubaoCredentials({
+        cookie,
+        sessionid: doubaoSessionid.value,
+        uid: doubaoUid.value,
+        web_id: doubaoWebId.value,
+        tea_uuid: doubaoTeaUuid.value
+      })
+    )
   } else {
     credentials.api_key = apiKeyValue.value.trim()
+  }
+  if (form.platform === 'joycode') {
+    // JoyCode：ptKey 即客户端登录态，存 api_key 后复制进专属键（后端按 ptKey 读取，
+    // loginType 缺省 PIN_JD_CLOUD，userId 由后端从 ptKey 推导）。
+    credentials.ptKey = apiKeyValue.value.trim()
+  }
+  if (form.platform === 'deveco') {
+    credentials.accessToken = apiKeyValue.value.trim()
   }
   if (form.platform === 'gemini') {
     credentials.tier_id = geminiTierAIStudio.value

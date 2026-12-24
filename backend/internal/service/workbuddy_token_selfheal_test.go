@@ -412,7 +412,135 @@ func TestWorkbuddyRefresherRejectsUpstreamError(t *testing.T) {
 	}
 	_, err := refresher.Refresh(context.Background(), account)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "401")
+	// 归一后的错误携带上游业务码（code=12153）；12153 同时必须命中 revoked 哨兵
+	// （不可重试判定的依据），HTTP 状态语义由 workbuddyRefreshFailureError 统一。
+	require.ErrorIs(t, err, errWorkbuddyRefreshTokenRevoked)
+	require.True(t, isNonRetryableRefreshError(err), "12153 必须判不可重试（不得重试盲打已死的票）")
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-21 批量 401 事件：refresh_token 寿命追踪 + revoked 哨兵
+// ---------------------------------------------------------------------------
+
+// TestWorkbuddyRefreshEnvelopeParsesRefreshExpiresIn 信封必须解析 refreshExpiresIn
+// 并落库 refresh_expires_at（旧信封只解析 expiresIn，refresh_token 寿命不可见）。
+func TestWorkbuddyRefreshEnvelopeParsesRefreshExpiresIn(t *testing.T) {
+	now := time.Now()
+	refreshExpiresAt := now.Add(29 * 24 * time.Hour).Unix()
+	env := workbuddyRefreshResponse{
+		Code: 0,
+		Data: struct {
+			AccessToken      string `json:"accessToken"`
+			RefreshToken     string `json:"refreshToken"`
+			ExpiresIn        int64  `json:"expiresIn"`
+			RefreshExpiresIn int64  `json:"refreshExpiresIn"`
+			Domain           string `json:"domain"`
+		}{
+			AccessToken:      "at-new",
+			RefreshToken:     "rt-new",
+			ExpiresIn:        45 * 24 * 3600,
+			RefreshExpiresIn: 29 * 24 * 3600,
+		},
+	}
+	next := map[string]any{"realm": "cn"}
+	applyWorkbuddyRefreshEnvelope(next, env, now)
+	require.Equal(t, "at-new", next["access_token"])
+	require.Equal(t, "rt-new", next["refresh_token"])
+	require.EqualValues(t, refreshExpiresAt, next["refresh_expires_at"],
+		"refreshExpiresIn 应换算为 refresh_expires_at 落库")
+	require.Equal(t, "cn", next["realm"], "必须保留无关字段")
+}
+
+// TestWorkbuddyRefreshEnvelopeDefaultsRefreshLifetime 上游轮换了 refresh_token 但
+// 没给 refreshExpiresIn 时，按默认寿命（21 天）估算，保证强制轮换窗口对存量账号生效；
+// 上游没轮换且没给寿命时不落该字段（维持未知语义）。
+func TestWorkbuddyRefreshEnvelopeDefaultsRefreshLifetime(t *testing.T) {
+	now := time.Now()
+	mkEnv := func(withNewRT bool) workbuddyRefreshResponse {
+		env := workbuddyRefreshResponse{Data: struct {
+			AccessToken      string `json:"accessToken"`
+			RefreshToken     string `json:"refreshToken"`
+			ExpiresIn        int64  `json:"expiresIn"`
+			RefreshExpiresIn int64  `json:"refreshExpiresIn"`
+			Domain           string `json:"domain"`
+		}{AccessToken: "at"}}
+		if withNewRT {
+			env.Data.RefreshToken = "rt-rotated"
+		}
+		return env
+	}
+
+	t.Run("轮换但未给寿命→按默认估算", func(t *testing.T) {
+		next := map[string]any{}
+		applyWorkbuddyRefreshEnvelope(next, mkEnv(true), now)
+		expected := now.Add(workbuddyRefreshExpiresInDefault).Unix()
+		require.EqualValues(t, expected, next["refresh_expires_at"])
+	})
+	t.Run("未轮换且未给寿命→不落字段", func(t *testing.T) {
+		next := map[string]any{}
+		applyWorkbuddyRefreshEnvelope(next, mkEnv(false), now)
+		_, exists := next["refresh_expires_at"]
+		require.False(t, exists, "未知语义：不得伪造 refresh_token 寿命")
+	})
+}
+
+// TestWorkbuddyNeedsRefreshDrivenByRefreshTokenLifetime refresh_token 寿命驱动的
+// 强制轮换：access_token 还很新鲜，但 refresh_token 即将到期 → 必须刷
+// （2026-12-21 事件的根因判据：旧实现只看 access_token，无流量账号直到撞 401 才发现票死）。
+func TestWorkbuddyNeedsRefreshDrivenByRefreshTokenLifetime(t *testing.T) {
+	freshAccessExp := time.Now().Add(40 * 24 * time.Hour).Unix()
+	creds := WorkbuddyCredentials{
+		AccessToken:      workbuddyTestJWT(t, freshAccessExp, "u"),
+		RefreshToken:     "rt",
+		ExpiresAt:        freshAccessExp,
+		RefreshExpiresAt: time.Now().Add(12 * time.Hour).Unix(), // < 24h 轮换窗口
+	}
+	require.True(t, workbuddyTokenNeedsRefresh(creds, time.Now()),
+		"refresh_token 距到期不足轮换窗口时必须刷新，哪怕 access_token 还很新鲜")
+
+	creds.RefreshExpiresAt = time.Now().Add(72 * time.Hour).Unix()
+	require.False(t, workbuddyTokenNeedsRefresh(creds, time.Now()),
+		"refresh_token 寿命尚远时不应提前轮换")
+
+	// 后台刷新器与请求路径同判据。
+	account := &Account{Platform: PlatformWorkbuddy, Credentials: map[string]any{
+		"access_token":      workbuddyTestJWT(t, freshAccessExp, "u"),
+		"refresh_token":     "rt",
+		"expires_at":        freshAccessExp,
+		"refresh_expires_at": time.Now().Add(12 * time.Hour).Unix(),
+	}}
+	refresher := NewWorkBuddyTokenRefresher(nil, nil, nil)
+	require.True(t, refresher.NeedsRefresh(account, 24*time.Hour),
+		"后台刷新器必须同样被 refresh_token 寿命驱动")
+}
+
+// TestWorkbuddyRefreshFailureRevokedIsSentinel 12153 必须包上哨兵错误
+// （后台刷新链 isNonRetryableRefreshError 据此直接标 error，不再重试盲打）。
+func TestWorkbuddyRefreshFailureRevokedIsSentinel(t *testing.T) {
+	raw := []byte(`{"code":12153,"msg":"refresh token failed:idsvc token: invalid_grant: refresh token revoked"}`)
+	var env workbuddyRefreshResponse
+	require.NoError(t, json.Unmarshal(raw, &env))
+
+	err := workbuddyRefreshFailureError(http.StatusUnauthorized, raw, &env)
+	require.Error(t, err)
+	require.True(t, isWorkbuddyRefreshTokenRevokedError(err), "12153 必须命中哨兵")
+	require.True(t, isNonRetryableRefreshError(err), "revoked 必须判不可重试")
+
+	// 无 "invalid_grant" 字面的形态同样命中（哨兵的存在意义）。
+	plain := []byte(`{"code":12153,"msg":"refresh token revoked"}`)
+	var env2 workbuddyRefreshResponse
+	require.NoError(t, json.Unmarshal(plain, &env2))
+	err2 := workbuddyRefreshFailureError(http.StatusUnauthorized, plain, &env2)
+	require.True(t, isWorkbuddyRefreshTokenRevokedError(err2))
+	require.True(t, isNonRetryableRefreshError(err2))
+
+	// 其它 401 不带哨兵（维持既有语义：可能只是 access_token 过期，可冷却自愈）。
+	other := []byte(`{"code":401,"msg":"unauthorized"}`)
+	var env3 workbuddyRefreshResponse
+	require.NoError(t, json.Unmarshal(other, &env3))
+	err3 := workbuddyRefreshFailureError(http.StatusUnauthorized, other, &env3)
+	require.False(t, isWorkbuddyRefreshTokenRevokedError(err3))
+	require.False(t, isNonRetryableRefreshError(err3))
 }
 
 // ---------------------------------------------------------------------------

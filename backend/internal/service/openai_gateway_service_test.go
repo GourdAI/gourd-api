@@ -1298,6 +1298,59 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverKeepsBindin
 	}
 }
 
+// TestOpenAISelectAccountWithLoadAwareness_StickyBusySpillsToIdleAccount is the
+// regression test for the "限流后不换渠道、一直绑定同一账号" bug. When the
+// sticky-bound account has no free concurrency slot but another account is idle,
+// the request must spill over to the idle account immediately instead of being
+// parked behind the sticky account. The old code returned a StickySessionWaitTimeout
+// WaitPlan here whenever the bounded wait queue still had room
+// (waitingCount < StickySessionMaxWaiting), so with concurrency=1 a single in-flight
+// request blocked the whole sticky session for up to 120s and then surfaced a 429
+// "Concurrency limit exceeded for account" while idle accounts sat unused.
+func TestOpenAISelectAccountWithLoadAwareness_StickyBusySpillsToIdleAccount(t *testing.T) {
+	sessionHash := "sticky-busy-spill"
+	groupID := int64(1)
+	repo := stubOpenAIAccountRepo{
+		accounts: []Account{
+			{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, GroupIDs: []int64{groupID}},
+			{ID: 2, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, GroupIDs: []int64{groupID}},
+		},
+	}
+	cache := &stubGatewayCache{
+		sessionBindings: map[string]int64{"openai:" + sessionHash: 1},
+	}
+	concurrencyCache := stubConcurrencyCache{
+		acquireResults: map[int64]bool{1: false, 2: true}, // sticky account (1) busy, account 2 idle
+		waitCounts:     map[int64]int{1: 0},               // wait queue still has room (< default 3)
+		loadMap: map[int64]*AccountLoadInfo{
+			1: {AccountID: 1, LoadRate: 100}, // sticky account saturated
+			2: {AccountID: 2, LoadRate: 0},   // account 2 idle
+		},
+	}
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = true
+	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+
+	svc := &OpenAIGatewayService{
+		accountRepo:        repo,
+		cache:              cache,
+		cfg:                cfg,
+		concurrencyService: NewConcurrencyService(concurrencyCache),
+	}
+
+	selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, sessionHash, "gpt-4", nil)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, int64(2), selection.Account.ID, "busy sticky account must spill over to the idle account")
+	require.True(t, selection.Acquired, "spillover account slot must be acquired immediately")
+	require.Nil(t, selection.WaitPlan, "must not park the request behind the busy sticky account")
+	require.Equal(t, int64(1), cache.sessionBindings["openai:"+sessionHash], "spillover must not migrate the durable sticky binding")
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+}
+
 func TestOpenAISelectAccountWithLoadAwareness_PrefersLowerLoad(t *testing.T) {
 	groupID := int64(1)
 	repo := stubOpenAIAccountRepo{

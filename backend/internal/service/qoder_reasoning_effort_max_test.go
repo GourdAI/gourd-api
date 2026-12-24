@@ -65,6 +65,53 @@ func TestQoderReasoningEffortModelScale(t *testing.T) {
 	require.Equal(t, "xhigh", normalizeOpenAIReasoningEffortForModel("max", "zzmodel"))
 }
 
+// TestMiniMaxOfficialEffortModelsKeepMax 锁定 MiniMax 开放平台官方文档
+// （platform.minimaxi.com《模型对比》《text-openai-api》思考深度控制章节）取证的
+// max 档家族：MiniMax-M4 / M4-Highspeed / Internal-Model / M3.1-Flash 的
+// reasoning_effort 档位为 low/medium/high/xhigh/max（默认 max），网关不得再把
+// 客户端显式请求的 max 折叠成 xhigh。
+//
+// 同时锁定**不**宣告 max 的 MiniMax 家族（防止按 minimax- 前缀一刀切）：
+//   - MiniMax-M3：官方明确不支持深度调节；
+//   - MiniMax-M2.x 系：已列入历史模型，官方模型对比未登记档位清单。
+func TestMiniMaxOfficialEffortModelsKeepMax(t *testing.T) {
+	keepMax := []string{
+		"minimax-m4",
+		"minimax-m4-highspeed",
+		"MiniMax-M4",
+		"minimax_internal_model",
+		"minimax-m3.1-flash",
+		"minimax-m3_1-flash-highspeed",
+	}
+	for _, model := range keepMax {
+		t.Run("max/"+model, func(t *testing.T) {
+			require.Equal(t, "max", normalizeOpenAIReasoningEffortForModel("max", model))
+			require.True(t, isMiniMaxOfficialEffortModel(model))
+		})
+	}
+
+	folded := []string{
+		"minimax-m3",    // 官方：effort 被忽略，无档位可调
+		"minimax-m2.7",  // 历史模型，无档位清单取证
+		"minimax-m2-7",  // 同上（连字符写法，归一化后也不得误入白名单）
+		"minimax-m2.7-highspeed",
+		"minimax-abab6.5", // 非 M 系产品线
+		"abab6.5-chat",    // 无 minimax 前缀，不得命中
+		"minimax/M4",      // 供应商前缀路径：lastOpenAIModelSegment 剥前缀后只剩 "m4"，
+		// 与 deepseek-v4 白名单对裸 m4 同样不命中，属既有全局口径，不为本函数开特例。
+	}
+	for _, model := range folded {
+		t.Run("fold/"+model, func(t *testing.T) {
+			require.Equal(t, "xhigh", normalizeOpenAIReasoningEffortForModel("max", model))
+			require.False(t, isMiniMaxOfficialEffortModel(model))
+		})
+	}
+
+	// 非 max 档位不受本次修复影响。
+	require.Equal(t, "high", normalizeOpenAIReasoningEffortForModel("high", "minimax-m4"))
+	require.Equal(t, "xhigh", normalizeOpenAIReasoningEffortForModel("xhigh", "minimax-m4"))
+}
+
 // TestExtractQoderReasoningEffortKeepsMaxFromGatewayCandidates 复现 Qoder 网关的
 // 真实调用形态：extractOpenAIReasoningEffortFromBody(body, upstreamModel,
 // billingModel, originalModel)，第一个非空候选是映射后 key（dfmodel）。

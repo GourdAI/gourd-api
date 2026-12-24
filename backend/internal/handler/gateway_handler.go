@@ -1209,6 +1209,15 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
+	// 固定协议平台（WorkBuddy / Qoder / Trae / JoyCode 等）有自己的平台默认目录，
+	// 不能落到下方 Claude 兜底——那会把整份 Anthropic 目录推给一个根本服务不了
+	// Claude 的分组（2026-12-10 JoyCode 联调实测：key 绑定 joycode 分组时
+	// /v1/models 返回 11 个 claude-* 模型，全部不可调用）。
+	if ids := defaultModelIDsForPlatform(platform); len(ids) > 0 && platform != service.PlatformAnthropic {
+		writeModelsList(c, platform, h.filterPricedModelsForKey(c.Request.Context(), ids, apiKey))
+		return
+	}
+
 	writeModelsListResponse(c, h.filterPricedClaudeModels(c, claude.DefaultModels))
 }
 
@@ -1373,7 +1382,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 	seen := make(map[string]struct{})
 	models := make([]string, 0)
 	schedulablePlatforms := h.gatewayService.GetSchedulablePlatforms(ctx, groupID)
-	for _, platform := range []string{service.PlatformAnthropic, service.PlatformGemini, service.PlatformOpenAI, service.PlatformAntigravity, service.PlatformGrok, service.PlatformKimi, service.PlatformZhipu, service.PlatformDeepseek, service.PlatformMiniMax, service.PlatformOpenCodeGo, service.PlatformWorkbuddy, service.PlatformQoder, service.PlatformTrae} {
+	for _, platform := range []string{service.PlatformAnthropic, service.PlatformGemini, service.PlatformOpenAI, service.PlatformAntigravity, service.PlatformGrok, service.PlatformKimi, service.PlatformZhipu, service.PlatformDeepseek, service.PlatformMiniMax, service.PlatformOpenCodeGo, service.PlatformWorkbuddy, service.PlatformQoder, service.PlatformTrae, service.PlatformJoycode, service.PlatformDevEco} {
 		platformModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
 		if len(platformModels) == 0 {
 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
@@ -1563,10 +1572,14 @@ func defaultModelIDsForPlatform(platform string) []string {
 		return service.DefaultQoderModelIDs()
 	case service.PlatformTrae:
 		return service.DefaultTraeModelIDs()
+	case service.PlatformJoycode:
+		return service.DefaultJoycodeModelIDs()
+	case service.PlatformDevEco:
+		return service.DefaultDevEcoModelIDs()
 	case service.PlatformComposite:
 		ids := make([]string, 0)
 		seen := make(map[string]struct{})
-		for _, concretePlatform := range []string{service.PlatformAnthropic, service.PlatformGemini, service.PlatformOpenAI, service.PlatformAntigravity, service.PlatformGrok, service.PlatformKimi, service.PlatformZhipu, service.PlatformDeepseek, service.PlatformMiniMax, service.PlatformOpenCodeGo, service.PlatformWorkbuddy, service.PlatformQoder, service.PlatformTrae} {
+		for _, concretePlatform := range []string{service.PlatformAnthropic, service.PlatformGemini, service.PlatformOpenAI, service.PlatformAntigravity, service.PlatformGrok, service.PlatformKimi, service.PlatformZhipu, service.PlatformDeepseek, service.PlatformMiniMax, service.PlatformOpenCodeGo, service.PlatformWorkbuddy, service.PlatformQoder, service.PlatformTrae, service.PlatformJoycode, service.PlatformDevEco} {
 			for _, id := range defaultModelIDsForPlatform(concretePlatform) {
 				if _, ok := seen[id]; ok {
 					continue

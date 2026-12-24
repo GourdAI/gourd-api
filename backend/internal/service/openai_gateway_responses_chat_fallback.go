@@ -143,7 +143,10 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	if err != nil {
 		return nil, err
 	}
-	responsesResp := apicompat.ChatCompletionsResponseToResponses(ccResp, originalModel, customTools, functionTools, toolSearch, namespaceTools)
+	// 客户端响应回显入口模型；原始 ccResp 已由 readCCUpstreamJSONResponse 里的
+	// observer 记录，计费/ops 仍走 originalModel（渠道映射后的值），不受此处影响。
+	clientModel := clientFacingChatModel(c, originalModel)
+	responsesResp := apicompat.ChatCompletionsResponseToResponses(ccResp, clientModel, customTools, functionTools, toolSearch, namespaceTools)
 	s.cacheReasoningItemsFromOutput(responsesResp.Output)
 
 	if s.responseHeaderFilter != nil {
@@ -183,7 +186,11 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
-	state := apicompat.NewChatCompletionsToResponsesStreamState(originalModel)
+	// 流事件的 response.model 全部取自 state.Model（仅当为空才回落上游
+	// chunk.Model），所以这里传入口模型即可覆盖 response.created /
+	// response.completed 等所有事件，qmodel_latest 之类内部代号不会泄漏。
+	clientModel := clientFacingChatModel(c, originalModel)
+	state := apicompat.NewChatCompletionsToResponsesStreamState(clientModel)
 	state.CustomTools = customTools
 	state.FunctionTools = functionTools
 	state.ToolSearchDeclared = toolSearch

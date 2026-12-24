@@ -417,6 +417,14 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return s.testTraeAccountConnection(c, account, modelID, prompt)
 	}
 
+	if account.IsJoycode() {
+		return s.testJoycodeAccountConnection(c, account, modelID, prompt)
+	}
+
+	if account.IsDevEco() {
+		return s.testDevEcoAccountConnection(c, account, modelID, prompt)
+	}
+
 	return s.testClaudeAccountConnection(c, account, modelID)
 }
 

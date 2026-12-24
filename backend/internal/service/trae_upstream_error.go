@@ -23,11 +23,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -53,6 +55,14 @@ const traeSessionRecoveryCooldown = 10 * time.Minute
 // traeQuotaErrorCodes 额度/积分类错误码（可自动恢复）。
 var traeQuotaErrorCodes = map[string]struct{}{
 	"1005": {}, // 套餐/积分额度耗尽（plan or credits limit）
+	// 4011/4021：每日 AI 聊天请求数上限（官方 docs.trae.ai/ide/error-codes：
+	// "AI Chat usage today has reached the limit, try again tomorrow"，4021 同义）。
+	// 【2026-12-24 实测归级】HTTP 403 + {"code":4011,"message":"access_rejected [U002]"}
+	// 在 5 个账号上全量复现——票经 ExchangeToken 实测有效、换票成功、账号 active，
+	// 纯上游免费额度动作。此前落 unknown → 不落状态、不换号、不出 429，用户看到的是
+	// sticky 号上空等 120s 的「一直排队」。归入 quota：次日 0 点恢复 + 换号 + 429 Retry-After。
+	"4011": {},
+	"4021": {},
 }
 
 // traeSessionErrorCodes 登录态类错误码：access token 已不可用，需重新登录换取。
@@ -90,6 +100,88 @@ func classifyTraeBusinessError(code string) traeUpstreamErrorClass {
 // 若仍被限额，下一次请求会再次触发标记。
 func traeQuotaRecoveryUntil(now time.Time) time.Time {
 	return timezone.StartOfDay(now).AddDate(0, 0, 1)
+}
+
+// ── 4011/4021 持续限流的冷却延长（对齐 YuapXc/work2api recovery.go classifyRejection）──
+//
+// 【为什么需要】quota 类默认冷却到次日 0 点，隐含假设「跨天即恢复」。但上游在
+// 活动日/风控收紧期可能**连续多天**对同一账号返回 4011（work2api 在真机运营中
+// 实测到「持续 ≥30 分钟仍在限流」与「长时间空闲后仍被限」两种形态）。若维持
+// 次日 0 点固定冷却，这类账号会在每天 0 点被放回调度 → 立刻再撞 4011 → 再冷却，
+// 每天白撞一次并把失败留给用户。
+//
+// 【机制】进程内按账号跟踪 4011/4021 的首次出现时刻（traeRateLimitStates.since）。
+// 首次 4011 只记时不延长；自首次命中起 ≥30 分钟（traePersistentRateWindow）后
+// 再次撞 4011 判定「持续受限」，冷却从「次日 0 点」改为「至少再延 30 分钟」
+// （取两者较晚值——跨 0 点的场景本就是次日恢复，延长只对「当天内已持续受限」
+// 的形态起作用）。成功响应即清除标记（traeClearRateLimit）。
+//
+// 【为什么不做成管理台开关】work2api 的 trae_long_rate_cooldown 默认关且需开
+// 关启用；本仓的口径是「持续性受限必须多冷却」——延长只在已确认持续受限后生效，
+// 不改变单日首撞的处置，没有误伤面，不需要开关。
+//
+// 【为什么只在成功时清零而不做空闲超时重置】work2api 的 RateIdle（长时间空闲后
+// 仍限流 → 也判持续）放在管理台开关后面；本仓保守处理：只看 RateSince（首次
+// 4011 起持续窗口内仍在 4011），成功响应即清零。空闲后首撞 4011 按「首次」处置
+// （次日 0 点冷却），避免低流量账号被误判持续受限。
+
+// traePersistentRateWindow 持续限流判定窗口：首次 4011 后该窗口内再次撞 4011
+// 视为「持续受限」。与 work2api 的 30 分钟口径一致。
+const traePersistentRateWindow = 30 * time.Minute
+
+// traePersistentRateMinCooldown 持续受限时的最小追加冷却时长（与判定窗口同值）。
+const traePersistentRateMinCooldown = 30 * time.Minute
+
+// traeRateLimitState 单账号的 4011/4021 持续限流跟踪（进程内，重启即清零——
+// 与账号状态字段不同，本状态只用于「延长冷却」的增量决策，丢失只影响一次判定）。
+type traeRateLimitState struct {
+	mu    sync.Mutex
+	since map[int64]time.Time
+}
+
+var traeRateLimitStates = &traeRateLimitState{since: map[int64]time.Time{}}
+
+// traeNoteRateLimit 记录一次 4011/4021 命中，返回该账号是否已处于「持续受限」
+// 窗口内（首次命中返回 false 并记时）。
+func (st *traeRateLimitState) note(accountID int64, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	first, ok := st.since[accountID]
+	if !ok || now.Sub(first) > 24*time.Hour {
+		// 无记录或记录过旧（跨天自然重置）：记本次为首次。
+		st.since[accountID] = now
+		return false
+	}
+	// 持续判定：首次 4011 起超过判定窗口仍在 4011 → 持续受限。
+	return now.Sub(first) >= traePersistentRateWindow
+}
+
+// traeClearRateLimit 成功响应时清除该账号的持续限流标记。
+func (st *traeRateLimitState) clear(accountID int64) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	delete(st.since, accountID)
+}
+
+// traeQuotaCooldownUntil 按错误码计算 quota 类错误的冷却截止时刻。
+//
+//   - 4011/4021：默认次日 0 点；若本账号已处于持续限流窗口（traeNoteRateLimit
+//     返回 true），再延长至少 traePersistentRateMinCooldown。
+//   - 其余（1005 等）：次日 0 点，无延长。
+func traeQuotaCooldownUntil(code string, accountID int64, now time.Time) time.Time {
+	until := traeQuotaRecoveryUntil(now)
+	switch strings.TrimSpace(code) {
+	case "4011", "4021":
+	default:
+		return until
+	}
+	if !traeRateLimitStates.note(accountID, now) {
+		return until
+	}
+	if extended := now.Add(traePersistentRateMinCooldown); extended.After(until) {
+		return extended
+	}
+	return until
 }
 
 // traeBusinessErrorDetail 拼装管理端可见的错误详情（空消息回落 code 文本，上游原文
@@ -153,7 +245,11 @@ func applyTraeBusinessErrorClass(ctx context.Context, repo AccountRepository, ac
 	switch class {
 	case traeErrorClassQuota:
 		reason := fmt.Sprintf("Trae upstream quota exhausted (code %s): %s", code, detail)
-		if err := repo.SetTempUnschedulable(stateCtx, account.ID, traeQuotaRecoveryUntil(time.Now()), reason); err != nil {
+		// 4011/4021 走持续限流感知口径（见 traeQuotaCooldownUntil 注释）：默认次日
+		// 0 点，账号已持续受限时再延长至少 30 分钟。Retry-After（两处构造点）与
+		// 本截止时刻同源，客户端退避与调度冷却不会出现矛盾。
+		until := traeQuotaCooldownUntil(code, account.ID, time.Now())
+		if err := repo.SetTempUnschedulable(stateCtx, account.ID, until, reason); err != nil {
 			logger.L().Warn("trae quota error set temp unschedulable failed",
 				zap.Int64("account_id", account.ID), zap.String("code", code), zap.Error(err))
 		}
@@ -269,9 +365,12 @@ func newTraeStreamFailoverError(err error, now time.Time) *UpstreamFailoverError
 
 	headers := http.Header{}
 	if class == traeErrorClassQuota {
-		// 额度按自然日/自然月重置，与 SetTempUnschedulable 的次日 0 点同口径；
-		// 上限 7 天由 handler 的 isSafeRetryAfter 把关，本值不会超 24h。
-		if delta := traeQuotaRecoveryUntil(now).Sub(now); delta > 0 {
+		// 冷却截止时刻与 SetTempUnschedulable 同源（traeQuotaCooldownUntil：默认次日
+		// 0 点，4011/4021 持续受限时延长至少 30 分钟）；上限 7 天由 handler 的
+		// isSafeRetryAfter 把关，本值不会超 24h。本函数无账号上下文（调用方构造
+		// 换号错误时未必带账号），4011 持续判定按 accountID=0 聚合——同进程内所有
+		// 无账号调用共享一条限流时间线，语义上仍是「4011 持续中」。
+		if delta := traeQuotaCooldownUntil(code, 0, now).Sub(now); delta > 0 {
 			headers.Set("Retry-After", strconv.FormatInt(int64(math.Ceil(delta.Seconds())), 10))
 		}
 	}
@@ -341,4 +440,121 @@ func (s *OpenAIGatewayService) markTraeAccountFromBusinessError(ctx context.Cont
 		Message:            fmt.Sprintf("trae upstream business error code=%s", strings.TrimSpace(code)),
 		Detail:             traeBusinessErrorDetail(code, message),
 	})
+}
+
+// ── HTTP 4xx/5xx JSON 错误体形态（2026-12-24 实测新增） ─────────────────────────
+//
+// 【为什么必须补这一段】4011/4021 首次归级（12-24 上午）只接了「HTTP 200 + 流内
+// event:error」路径。同日午后上游把同一拒绝改成了**HTTP 403 + JSON 体**形态
+// （{"code":4011,"message":"access_rejected [U002]"}），该路径完全没有 Trae 错误码
+// 处置：403 落通用 failover（shouldFailoverUpstreamError 状态集），会逐号重放，但
+// 账号不落任何状态（rate limit 规则不认识 4011）、不出 429/Retry-After、无「重登
+// 无效」提示——用户侧表现为「重新登录也没用，一直 403」。
+//
+// 本函数从上游 HTTP 错误体提取 Trae 业务码，与流内形态**同一分级、同一处置**：
+// 落账号状态（markTraeAccountFromBusinessError，含按请求去重）并构造与
+// newTraeStreamFailoverError 同口径的 UpstreamFailoverError（quota → 429 +
+// Retry-After，session → 401，restrict → 403）。字典外码返回 nil，走通用链路。
+
+// traeHTTPErrorBusinessCode 从上游 HTTP 错误体提取 Trae 业务码。
+// 实测形态：{"code":4011,"message":"access_rejected [U002]"}（code 为 JSON 数字）；
+// 兼容字符串形态与 extractUpstreamErrorCode 的 "error.code" 嵌套形态。
+func traeHTTPErrorBusinessCode(body []byte) (code, message string) {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return "", ""
+	}
+	code = strings.TrimSpace(extractUpstreamErrorCode(body))
+	if code == "" {
+		if n := gjson.GetBytes(body, "code"); n.Exists() {
+			code = n.String()
+		}
+	}
+	message = strings.TrimSpace(extractUpstreamErrorMessage(body))
+	return code, message
+}
+
+// handleTraeHTTPErrorBody 对 Trae 上游 HTTP >=400 响应做业务码分级处置。
+// 返回 nil 表示字典外码（或无码）：调用方继续走通用 failover 链路。
+func (s *OpenAIGatewayService) handleTraeHTTPErrorBody(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, body []byte, upstreamMsg string) *UpstreamFailoverError {
+	if s == nil || account == nil || !account.IsTrae() || resp == nil {
+		return nil
+	}
+	code, message := traeHTTPErrorBusinessCode(body)
+	if code == "" {
+		return nil
+	}
+	class := classifyTraeBusinessError(code)
+	if class == traeErrorClassNone {
+		return nil
+	}
+	// 落账号状态与流内路径同源（含按请求去重；上游重发同码只处置一次）。
+	if class != traeErrorClassUnknown {
+		applyTraeBusinessErrorClass(ctx, s.accountRepo, account, code, class, message)
+	} else {
+		logger.L().Debug("trae upstream http error code not classified",
+			zap.Int64("account_id", account.ID), zap.String("code", code), zap.Int("status", resp.StatusCode))
+	}
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		UpstreamStatusCode: resp.StatusCode,
+		UpstreamURL:        traeChatPath,
+		Kind:               "http_error",
+		Stage:              "trae_upstream_http",
+		Reason:             string(class),
+		Message:            fmt.Sprintf("trae upstream http error code=%s status=%d", code, resp.StatusCode),
+		Detail:             traeBusinessErrorDetail(code, message),
+	})
+
+	// failover 口径与 newTraeStreamFailoverError 一致：quota/session/restrict 都是
+	// 这张号的局部问题，换号；unknown 不落状态也不换号（请求级语义）。
+	if !traeFailoverErrorClass(class) {
+		return nil
+	}
+	statusCode := http.StatusBadGateway
+	switch class {
+	case traeErrorClassQuota:
+		statusCode = http.StatusTooManyRequests
+	case traeErrorClassSession:
+		statusCode = http.StatusUnauthorized
+	case traeErrorClassRestrict:
+		statusCode = http.StatusForbidden
+	}
+	msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
+	if msg == "" {
+		msg = "Trae upstream rejected the request"
+	}
+	msg = msg + " (code=" + code + ")"
+
+	headers := http.Header{}
+	if class == traeErrorClassQuota {
+		// 与 applyTraeBusinessErrorClass 的落库冷却同源（持续限流感知，见
+		// traeQuotaCooldownUntil）；本函数内 applyTraeBusinessErrorClass 刚记录过
+		// 首次命中，此处再调 note 必然返回 true（持续窗口内），口径一致。
+		if delta := traeQuotaCooldownUntil(code, account.ID, time.Now()).Sub(time.Now()); delta > 0 {
+			headers.Set("Retry-After", strconv.FormatInt(int64(math.Ceil(delta.Seconds())), 10))
+		}
+	}
+	errBody, marshalErr := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"type":    "upstream_error",
+			"code":    code,
+			"message": msg,
+		},
+	})
+	if marshalErr != nil {
+		errBody = []byte(`{"error":{"type":"upstream_error","message":"Trae upstream error"}}`)
+	}
+	return &UpstreamFailoverError{
+		StatusCode:        statusCode,
+		ResponseBody:      errBody,
+		ResponseHeaders:   headers,
+		Stage:             GatewayFailureStageInference,
+		Scope:             GatewayFailureScopeAccount,
+		Reason:            GatewayFailureReason("trae_" + string(class)),
+		NextAccountAction: NextAccountRetry,
+	}
 }

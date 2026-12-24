@@ -274,3 +274,124 @@ func TestTraeProbeFirstFrameIsIdempotent(t *testing.T) {
 	out = readAllTrae(t, reader)
 	require.Contains(t, out, "ok")
 }
+
+// ── HTTP 4xx/5xx JSON 错误体形态（2026-12-24 实测：4011 改走 403 + JSON） ─────
+//
+// 上游对同一拒绝存在两种传输形态：HTTP 200 + 流内 event:error，以及 HTTP 403 +
+// JSON 体（{"code":4011,"message":"access_rejected [U002]"}）。修复前后者完全
+// 无 Trae 处置：不落账号状态、不出 429/Retry-After。本组用例盯住：
+//  1. 字典内码（4011）必须返回 quota 口径的 UpstreamFailoverError（429 + Retry-After）
+//     且落临时不可调度；
+//  2. 字典外码（4001）不得接管（返回 nil，走通用链路）、不得落状态。
+
+func traeHTTPErrorTestServer(t *testing.T, status int, body string) (*httptest.Server, *OpenAIGatewayService, *traeErrRecordingRepo) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(server.Close)
+
+	repo := &traeErrRecordingRepo{}
+	svc := newWorkbuddyTestService(&workbuddyTestUpstream{client: server.Client()}, repo)
+	return server, svc, repo
+}
+
+// 403 + {"code":4011} → 必须包成 quota 换号错误：429 + Retry-After + 落临时不可调度。
+// 直接盯处置入口 handleTraeHTTPErrorBody（sendTraeUpstreamRequest 对 >=400 原样
+// 返回响应，处置发生在 forwardTraeChatCompletions 的调用点）。
+func TestTraeHTTPError403QuotaReturnsFailover(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{"daily_quota_4011", "4011"},
+		{"daily_quota_4021", "4021"},
+		{"credits_1005", "1005"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, svc, repo := traeHTTPErrorTestServer(t, http.StatusForbidden,
+				`{"code":`+tc.code+`,"message":"access_rejected [U002]"}`)
+			account := traeCreditsAccount(9110, server.URL, nil)
+			c := newWorkbuddyTestGinContext()
+
+			req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/agent/v3/llm_utils_chat", nil)
+			resp, rerr := svc.doOpenAIUpstream(req.WithContext(context.Background()), "", account)
+			require.NoError(t, rerr)
+			require.Equal(t, http.StatusForbidden, resp.StatusCode)
+			body, upstreamMsg := svc.readOpenAIUpstreamError(resp)
+
+			foErr := svc.handleTraeHTTPErrorBody(context.Background(), c, account, resp, body, upstreamMsg)
+			require.NotNil(t, foErr, "字典内码必须被 Trae 处置接管")
+			require.True(t, foErr.ShouldRetryNextAccount(), "必须允许切换到下一个账号")
+			require.False(t, foErr.RetryableOnSameAccount, "quota 对这张号是确定态，直接换号")
+			require.Equal(t, http.StatusTooManyRequests, foErr.StatusCode, "quota 类对客户端必须出 429")
+			require.NotEmpty(t, foErr.ResponseHeaders.Get("Retry-After"), "quota 类必须带 Retry-After")
+			require.Contains(t, string(foErr.ResponseBody), tc.code)
+
+			// 账号状态必须落库（次日 0 点恢复），不得永久 SetError。
+			tempCalls, until, reason, errorCalls, _ := repo.snapshot()
+			require.Equal(t, 1, tempCalls, "4011 必须落临时不可调度")
+			require.Zero(t, errorCalls)
+			require.True(t, until.After(time.Now()))
+			require.Contains(t, reason, tc.code)
+		})
+	}
+}
+
+// 会话/风控码走 HTTP JSON 形态时同样接管：session → 401 + 冷却，restrict → 403 + SetError。
+func TestTraeHTTPError403SessionAndRestrict(t *testing.T) {
+	t.Run("session_1001", func(t *testing.T) {
+		server, svc, repo := traeHTTPErrorTestServer(t, http.StatusUnauthorized,
+			`{"code":1001,"message":"session expired"}`)
+		account := traeCreditsAccount(9111, server.URL, map[string]any{"refresh_token": "rt-9111"})
+		c := newWorkbuddyTestGinContext()
+
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/agent/v3/llm_utils_chat", nil)
+		resp, _ := svc.doOpenAIUpstream(req.WithContext(context.Background()), "", account)
+		body, upstreamMsg := svc.readOpenAIUpstreamError(resp)
+
+		foErr := svc.handleTraeHTTPErrorBody(context.Background(), c, account, resp, body, upstreamMsg)
+		require.NotNil(t, foErr)
+		require.Equal(t, http.StatusUnauthorized, foErr.StatusCode)
+		tempCalls, _, _, errorCalls, _ := repo.snapshot()
+		require.Equal(t, 1, tempCalls, "持 refresh_token 的 1001 必须冷却而非永久下线")
+		require.Zero(t, errorCalls)
+	})
+	t.Run("restrict_4015", func(t *testing.T) {
+		server, svc, repo := traeHTTPErrorTestServer(t, http.StatusForbidden,
+			`{"code":4015,"message":"account risk"}`)
+		account := traeCreditsAccount(9112, server.URL, nil)
+		c := newWorkbuddyTestGinContext()
+
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/agent/v3/llm_utils_chat", nil)
+		resp, _ := svc.doOpenAIUpstream(req.WithContext(context.Background()), "", account)
+		body, upstreamMsg := svc.readOpenAIUpstreamError(resp)
+
+		foErr := svc.handleTraeHTTPErrorBody(context.Background(), c, account, resp, body, upstreamMsg)
+		require.NotNil(t, foErr)
+		require.Equal(t, http.StatusForbidden, foErr.StatusCode)
+		_, _, _, errorCalls, _ := repo.snapshot()
+		require.Equal(t, 1, errorCalls)
+	})
+}
+
+// 字典外码（4001 一类请求级语义）不得被 HTTP 形态接管：不落状态、不短路
+// （返回 nil，调用方继续走通用链路）。
+func TestTraeHTTPError403UnknownCodeNotIntercepted(t *testing.T) {
+	server, svc, repo := traeHTTPErrorTestServer(t, http.StatusBadRequest,
+		`{"code":4001,"message":"bad request"}`)
+	account := traeCreditsAccount(9113, server.URL, nil)
+	c := newWorkbuddyTestGinContext()
+
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/agent/v3/llm_utils_chat", nil)
+	resp, _ := svc.doOpenAIUpstream(req.WithContext(context.Background()), "", account)
+	body, upstreamMsg := svc.readOpenAIUpstreamError(resp)
+
+	foErr := svc.handleTraeHTTPErrorBody(context.Background(), c, account, resp, body, upstreamMsg)
+	require.Nil(t, foErr, "字典外码不得接管")
+	tempCalls, _, _, errorCalls, _ := repo.snapshot()
+	require.Zero(t, tempCalls)
+	require.Zero(t, errorCalls, "字典外码不得落账号状态")
+}

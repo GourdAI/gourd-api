@@ -5,10 +5,13 @@ package service
 // 三条链路（网关请求、积分/签到、连接测试）各自持有不同的出站传输层与 URL 校验器，
 // 但换票语义完全一致，故收敛到此：账号级锁 + 锁内双检 + ExchangeToken + 凭据写回。
 //
-// 两条实测纪律：
+// 三条实测纪律：
 //  1. refreshToken 会轮换 —— 响应带新值时必须覆盖落库，否则下次换票必失败；
 //  2. TokenExpireAt 是 epoch 毫秒（部分版本只给 TokenExpireDuration 秒），统一归一
-//     为秒写入 credentials.expires_at，供 traeTokenNeedsRefresh 判定提前刷新。
+//     为秒写入 credentials.expires_at，供 traeTokenNeedsRefresh 判定提前刷新；
+//  3. 每次成功换票都要推平 credentials.last_token_refresh_at（保活水位，判据见
+//     traeTokenKeepaliveDue）—— 只记后台路径的换票会让请求路径活跃账号被后台误判
+//     为保活到期，再做一次无谓的 refresh_token 轮换。
 
 import (
 	"bytes"
@@ -135,6 +138,13 @@ func (r *traeTokenRefresher) refresh(ctx context.Context, account *Account) erro
 			next["uid"] = uid
 		}
 	}
+	// 【保活水位与后台路径同源】本函数是网关请求路径（含预刷新 / 401 兜底）、积分/签到、
+	// 连接测试三条链路共用的换票实现。每次成功换票都必须推平 keepalive 水位
+	// （credentials.last_token_refresh_at，判据见 traeTokenKeepaliveDue），否则会出现
+	// 「请求路径反复换票、水位却停留在数周前」的时钟分叉：后台扫描据此把明明新鲜的账号
+	// 误判为保活到期，再做一次无谓换票（多一次 refresh_token 轮换风险）。
+	// 后台路径（traeTokenRefresherBackend.Refresh）写的是同一个键、同一个语义。
+	next["last_token_refresh_at"] = time.Now().Unix()
 	account.Credentials = next
 	if r.repo != nil {
 		if err := persistAccountCredentials(ctx, r.repo, account, account.Credentials); err != nil {

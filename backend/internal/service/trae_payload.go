@@ -497,8 +497,8 @@ type traeIDEContext struct {
 // 消息作 user_input，其余消息进 chat_history；session_id 与 conversation_id 同源。
 //
 // 会话锚点取**首条** user 消息（见 traeSessionAnchor），因此同一段对话的多轮请求
-// 天然命中同一 session_id；这里不再用当前轮的 userInput 作种子（那样每轮都变，
-// 上游侧会话缓存永远不命中）。
+// 天然复用同一 session_id。注意：这只是 ide/v1/chat 回退通道的**账单/用量归组键**，
+// 不是 prompt cache 的触发开关（详见 traeStableConversationID 的实测勘误）。
 func buildTraeIDEPayload(parsed *traeParsedRequest, creds TraeCredentials, model string, accountID int64) ([]byte, error) {
 	userInput := ""
 	userIdx := -1
@@ -644,8 +644,40 @@ func traeSessionAnchor(parsed *traeParsedRequest) string {
 	return ""
 }
 
-// traeStableConversationID 由「账号 ID + 会话锚点」派生稳定会话 ID：同一对话的多轮
-// 请求命中同一 session_id 上游才走上下文；账号 ID 参与派生，故不同账号绝不复用（防串话）。
+// traeStableConversationID 由「账号 ID + 会话锚点」派生稳定会话 ID，供
+// ide/v1/chat 回退通道按会话归组用量；账号 ID 参与派生，故不同账号绝不复用（防串话）。
+//
+// 【2026-11-26 实测勘误 · 请求体侧已穷举，勿再往出站 body 补缓存字段】
+// 此前注释称「同一对话的多轮请求命中同一 session_id 上游才走上下文，否则会话缓存
+// 永远不命中」——**不成立**。针对「是不是我们构造请求体时把缓存字段弄丢了」的质疑，
+// 用线上真实账号做了请求体全链路检查 + A/B 穷举：
+//
+//  1. 链路检查：主通道 buildTraeLLMUtilsChatBody 把 CC body 解成 map 后**原样透传**
+//     未识别的顶层字段，normalizeTraeChatRequest 只改 messages/tools/tool_choice，
+//     normalizeTraeMessageContent 对 []part 是原样透传——本层不剥 cache_control。
+//     真正丢断点的是上游 apicompat.AnthropicToChatCompletionsRequest（/v1/messages
+//     转 CC 时把 system blocks 用 joinResponsesContentPartText 拍平成纯文本，
+//     ChatCompletionsRequest 也没有 cache_control/prompt_cache_key 字段）。
+//  2. 出站穷举 A/B（各连发两次同前缀，12k token）：
+//     - 最小 body（当前线上形态）：token_usage 恒 cache_read/creation=0、
+//       cluster="normal_context"、metadata.prompt_cache_pool_record=null；
+//     - 只加 cache_control 断点（system / user / both 三形态）：**仍全部为 0**；
+//     - 只加 prompt_cache_key、加 session_id+conversation_id+request_id：仍全部为 0；
+//     - 补「官方字段集」（usage/model_name/access_type/chat_mode/config_source 等）：
+//       不带时 4001「cannot unmarshal string into LLMUtilsChatRequest.config_source
+//       of type idecopilot.ConfigSource」，按报错枚举出强类型合法值（config_source=1、
+//       access_type=1、chat_mode=1、scene_params=null、custom_model_uniq_id=null）后
+//       反而 4023「model is unknown」；换 chat_v3 / inline_chat 同样 4023；
+//     - timing_cost 帧恒 name="llm_raw_chat_v2"（不再分配前缀缓存池的管线）。
+//  3. 账单侧 query_user_usage_group_by_session 显示冷热请求确有折扣（1.2352 vs
+//     0.3976 credits），但 extra_info 的 cache_read_token / input_token /
+//     output_token **全为 0**，等待结算窗口复查仍全 0。
+//
+// 结论：请求体确实在 /v1/messages 转换层丢了 cache_control（对任何上游都是协议损耗），
+// 但**补回它也不能让 Trae 上报缓存计数**——缓存池分配由上游管线决定，当前两处
+// （SSE 帧 + 账单明细）都不给可入账的 token 数，网关只能如实记 0，不得伪造命中
+// （见 trae_sse_test.go 的账实护栏）。若上游恢复下发缓存明细，归一层
+// （traeExtractUsageObject 原样拷贝）会自动带出，无需改本层。
 //
 // 刻意**不**纳入 access_token：token 每次换票都会轮换（见 trae_token.go），拿它做种子
 // 会让同一段对话在换票后凭空断成两个会话。也不纳入 uid：uid 是建档后惰性回填的，

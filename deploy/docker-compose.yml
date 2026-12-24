@@ -27,6 +27,12 @@ services:
         hard: 100000
     ports:
       - "${BIND_HOST:-0.0.0.0}:${SERVER_PORT:-8080}:8080"
+      # JoyCode 浏览器登录自动回调端口池（39200-39299）：门户登录完成后 302 到
+      # http://127.0.0.1:<authPort>/，由 sub2api 进程内临时监听（0.0.0.0）收回调。
+      # Docker 回环映射会 DNAT 到容器 eth0，容器内监听 0.0.0.0 才能收到。
+      # 安全边界：仅发布到宿主机回环 + 会话 authKey 校验兜底。
+      # 不映射时自动回调不通，前端会降级为「粘贴回调地址」兜底路径。
+      - "127.0.0.1:39200-39299:39200-39299"
     volumes:
       # Data persistence (config.yaml will be auto-generated here)
       - sub2api_data:/app/data

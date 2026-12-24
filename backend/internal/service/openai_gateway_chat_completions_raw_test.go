@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -1176,6 +1177,145 @@ func TestIsOpenAIChatUsageOnlyStreamChunk(t *testing.T) {
 	require.False(t, isOpenAIChatUsageOnlyStreamChunk(`{"choices":[{"index":0}],"usage":{"prompt_tokens":1,"completion_tokens":2}}`))
 	require.False(t, isOpenAIChatUsageOnlyStreamChunk(`{"choices":[]}`))
 	require.False(t, isOpenAIChatUsageOnlyStreamChunk(``))
+}
+
+func TestClientFacingChatModelRewrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// 上游/协议层自报内部模型 key，给客户端的响应必须回显入口请求模型。
+	// 真实生产组合：ctxkey.Model = 入口模型，originalModel = 渠道映射后的值，
+	// 二者不同——旧测试把它们设成同一个值，恰好掩盖了回落分支取错模型的问题。
+	const entryModel = "qwen4-max-preview"
+	const channelMappedModel = "channel-mapped-model"
+
+	upstreamJSON := []byte(`{"id":"chatcmpl_1","object":"chat.completion","model":"qmodel_latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	upstreamSSE := strings.Join([]string{
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qmodel_latest","choices":[{"index":0,"delta":{"content":"ok"}}]}`,
+		"",
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"qmodel_latest","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+
+	newCase := func(stream bool) (*gin.Context, *httptest.ResponseRecorder, *http.Response) {
+		body := []byte(`{"model":"` + entryModel + `","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+		if stream {
+			body = []byte(`{"model":"` + entryModel + `","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		// 模拟 handler setOpsRequestContext：在渠道映射前写入入口模型。
+		c.Request = c.Request.WithContext(
+			context.WithValue(c.Request.Context(), ctxkey.Model, entryModel))
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(upstreamJSON)),
+		}
+		if stream {
+			resp.Header.Set("Content-Type", "text/event-stream")
+			resp.Body = io.NopCloser(strings.NewReader(upstreamSSE))
+		}
+		return c, rec, resp
+	}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	account := rawChatCompletionsTestAccount()
+
+	// 非流式：客户端看到入口模型（不是渠道映射值），observer 仍记录底层真实模型。
+	nonStreamCtx, nonStreamRec, nonStreamResp := newCase(false)
+	result, err := svc.bufferRawChatCompletions(nonStreamCtx, nonStreamResp, account,
+		channelMappedModel, "qmodel_latest", "qmodel_latest", nil, nil, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, entryModel, gjson.GetBytes(nonStreamRec.Body.Bytes(), "model").String())
+	require.NotContains(t, nonStreamRec.Body.String(), "qmodel_latest")
+	require.NotContains(t, nonStreamRec.Body.String(), channelMappedModel)
+	require.Equal(t, "qmodel_latest", result.UpstreamResponseModel, "审计仍看底层上游声明")
+	require.Equal(t, channelMappedModel, result.Model, "计费/ops 字段不受客户端改写影响")
+
+	// 流式：每个 data 帧都回显入口模型；usage 尾帧与 [DONE] 不受影响。
+	streamCtx, streamRec, streamResp := newCase(true)
+	streamResult, err := svc.streamRawChatCompletions(streamCtx, streamResp, account,
+		channelMappedModel, "qmodel_latest", "qmodel_latest", nil, nil, time.Now(), 10)
+	require.NoError(t, err)
+	wire := streamRec.Body.String()
+	require.Equal(t, 2, strings.Count(wire, `"model":"`+entryModel+`"`))
+	require.NotContains(t, wire, `"model":"qmodel_latest"`)
+	require.NotContains(t, wire, channelMappedModel)
+	require.Contains(t, wire, `"usage"`)
+	require.Contains(t, wire, "data: [DONE]")
+	require.Equal(t, "qmodel_latest", streamResult.UpstreamResponseModel, "审计仍看底层上游声明")
+
+	// composite 分组：路由中间件会把 ctxkey.Model 改写成上游模型，入口模型只
+	// 保留在 RequestedPublicModel 中，必须优先取后者。
+	compositeCtx, compositeRec, compositeResp := newCase(false)
+	compositeCtx.Request = compositeCtx.Request.WithContext(
+		context.WithValue(compositeCtx.Request.Context(), ctxkey.Model, "upstream-real-model"))
+	compositeCtx.Request = compositeCtx.Request.WithContext(
+		context.WithValue(compositeCtx.Request.Context(), ctxkey.RequestedPublicModel, entryModel))
+	_, err = svc.bufferRawChatCompletions(compositeCtx, compositeResp, account,
+		channelMappedModel, "qmodel_latest", "qmodel_latest", nil, nil, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, entryModel, gjson.GetBytes(compositeRec.Body.Bytes(), "model").String())
+	require.NotContains(t, compositeRec.Body.String(), "upstream-real-model")
+
+	// 无上下文（内部调用/漏写 handler）：raw 出口 fallback 为空，宁可原样透传，
+	// 也不能把渠道映射值当成入口模型回显。
+	noCtxRec := httptest.NewRecorder()
+	noCtx, _ := gin.CreateTestContext(noCtxRec)
+	noCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(`{}`)))
+	noCtxResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(upstreamJSON)),
+	}
+	_, err = svc.bufferRawChatCompletions(noCtx, noCtxResp, account,
+		channelMappedModel, "qmodel_latest", "qmodel_latest", nil, nil, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, "qmodel_latest", gjson.GetBytes(noCtxRec.Body.Bytes(), "model").String(),
+		"无法确定入口模型时不改写，也不会回显渠道映射值")
+
+	// 降级重建出口使用 originalModel 作为最后兜底，保证响应 model 字段非空、
+	// 不会回落到上游自报的内部代号。
+	require.Equal(t, channelMappedModel, clientFacingChatModel(noCtx, channelMappedModel))
+	require.Equal(t, entryModel, clientFacingChatModel(compositeCtx, channelMappedModel))
+}
+
+func TestClientFacingChatModelRewriteHelpers(t *testing.T) {
+	t.Parallel()
+
+	// response.model 也要改写，且不凭空创建缺失字段。
+	withNested := rewriteClientFacingChatModelResponse(
+		[]byte(`{"response":{"model":"qmodel_latest","status":"completed"}}`), "entry-model")
+	require.Equal(t, "entry-model", gjson.GetBytes(withNested, "response.model").String())
+	withoutModel := []byte(`{"choices":[{"text":"ok"}]}`)
+	require.Equal(t, string(withoutModel), string(rewriteClientFacingChatModelResponse(withoutModel, "entry-model")))
+
+	// 非法 JSON / 上游已回显入口模型时零改写（字节不变）。
+	invalid := []byte(`{"model":`)
+	require.Equal(t, string(invalid), string(rewriteClientFacingChatModelResponse(invalid, "entry-model")))
+	already := []byte(`{"model":"entry-model"}`)
+	require.Equal(t, string(already), string(rewriteClientFacingChatModelResponse(already, "entry-model")))
+
+	// SSE 前缀与空白变体必须原样保留（无空格 / 制表符 / 单空格），
+	// 这也是与 replaceModelInSSELine 硬编码 "data: " 的关键差异。
+	for _, tc := range []struct{ line, want string }{
+		{`data:{"model":"qmodel_latest"}`, `data:{"model":"entry-model"}`},
+		{"data:\t{\"model\":\"qmodel_latest\"}", "data:\t{\"model\":\"entry-model\"}"},
+		{"data: {\"model\":\"qmodel_latest\"}", "data: {\"model\":\"entry-model\"}"},
+	} {
+		require.Equal(t, tc.want, rewriteClientFacingChatModelSSELine(tc.line, "entry-model"), tc.line)
+	}
+	for _, line := range []string{
+		"data: [DONE]",
+		"event: ping",
+		": keepalive",
+		`data: {"error":{"message":"upstream failed"}}`,
+		"data: not-json",
+	} {
+		require.Equal(t, line, rewriteClientFacingChatModelSSELine(line, "entry-model"), line)
+	}
 }
 
 func TestEnsureOpenAIChatStreamUsage(t *testing.T) {

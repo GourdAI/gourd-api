@@ -1,6 +1,13 @@
 package service
 
-// trae_login_service.go Trae 真 OAuth 登录（浏览器授权 + 回调链接粘贴完成）。
+// trae_login_service.go Trae 真 OAuth 登录（浏览器授权；自动回调监听 + 粘贴兜底）。
+//
+// 自动回调（对齐 JoyCode 免粘贴范式，2026-12-13）：StartLogin 从端口池 39200-39299
+// 挑空闲端口并启动临时监听，授权 URL 的 auth_callback_url 直接指向该端口；授权完成后
+// 浏览器 302 到 http://127.0.0.1:<port>/authorize?...，部署侧已按 127.0.0.1 端口映射
+// 到容器（deploy/docker-compose*.yml），服务端截获回调 → 校验 traceID → completeLogin
+// 换票 → 会话置 completed；前端轮询 /oauth/poll 拿凭据自动回填。监听启动失败或上游
+// 未回显 traceID 时自动降级为纯粘贴模式（CallbackPort=0，粘贴路径照常可用）。
 //
 // 协议链路（cockpit-tools trae_oauth.rs / cpa-multi-plugins plugins/trae 双源
 // 交叉印证，2026-09-26 取证）：
@@ -29,6 +36,7 @@ package service
 // 惰性清理、一次性消费），与 qoder_oauth_service 同构。
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -40,6 +48,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -56,6 +66,12 @@ const (
 	// traeLoginPendingTTL 一次登录会话的有效期（对齐 cockpit OAUTH_TIMEOUT 的
 	// 放大值：用户切去浏览器输密码/扫码，10 分钟偏紧）。
 	traeLoginPendingTTL = 15 * time.Minute
+
+	// traeCallbackPortBase / traeCallbackPortSpan 自动回调端口池。与 JoyCode 共用
+	// 同一段池（JoyCode 会话最多同时占用其中少量端口，TCP 端口本身互斥不会撞；
+	// 部署侧的 127.0.0.1 端口映射 39200-39299 也因此两平台共享一份配置）。
+	traeCallbackPortBase = 39200
+	traeCallbackPortSpan = 100
 
 	// traeGuidanceProbeTimeout 单个 GetLoginGuidance 端点探测上限。三段兜底最坏
 	// 15s；auth-url 是浏览器点击后的同步请求，再长用户就会以为按钮没生效。
@@ -97,6 +113,8 @@ type TraeLoginService struct {
 
 	mu      sync.Mutex
 	pending map[string]*traeLoginPending
+	// listeners 是已启动的自动回调监听器（port → listener），用于会话结束/GC 时一并关闭。
+	listeners map[int]net.Listener
 }
 
 // traeLoginPending 一次进行中的登录会话。
@@ -110,11 +128,24 @@ type traeLoginPending struct {
 	LoginHost    string // GetLoginGuidance 结果（带 scheme）
 	ProxyID      *int64
 	Deadline     time.Time
+
+	// CallbackPort 是本次会话的自动回调端口（0 = 未启用自动回调，纯粘贴模式）。
+	CallbackPort int
+	// Completed 在自动回调换票成功后置位；PollLogin 据此返回凭据（一次性消费）。
+	Completed bool
+	// Result 是自动回调换票成功后的完整结果（供 PollLogin 取走）。
+	Result *TraeLoginResult
+	// PollErr 是自动回调处理失败的原因（终态：PollLogin 直接上抛，前端转粘贴兜底）。
+	PollErr error
 }
 
 // NewTraeLoginService 构造登录服务；复用 TraeOAuthService 的出站传输与代理解析。
 func NewTraeLoginService(oauth *TraeOAuthService) *TraeLoginService {
-	return &TraeLoginService{oauth: oauth, pending: map[string]*traeLoginPending{}}
+	return &TraeLoginService{
+		oauth:     oauth,
+		pending:   map[string]*traeLoginPending{},
+		listeners: map[int]net.Listener{},
+	}
 }
 
 // TraeLoginStartOptions 发起登录的入参。
@@ -143,6 +174,12 @@ type TraeLoginStartResult struct {
 	// 与「给已有账号重新登录」时必须把它们传回去复用，否则每重试一次多占一个设备槽。
 	DeviceID  string `json:"device_id"`
 	MachineID string `json:"machine_id"`
+	// CallbackPort > 0 表示自动回调监听已就绪：前端据此走「轮询等凭据自动回填」，
+	// 粘贴入口折叠为兜底。监听启动失败时为 0（前端直接展示粘贴路径）。
+	CallbackPort int `json:"callback_port,omitempty"`
+	// AuthKey 是本次会话的回跳校验密钥。上游授权页不回显它，仅作为端口池上的
+	// 会话绑定校验（回调按端口反查会话；粘贴路径另有 traceID 校验兜底）。
+	AuthKey string `json:"auth_key,omitempty"`
 }
 
 // TraeLoginCredentials 登录完成后的凭据集（snake_case，可直接并入账号 credentials）。
@@ -223,11 +260,22 @@ func (s *TraeLoginService) StartLoginWithOptions(ctx context.Context, opts TraeL
 			return nil, infraerrors.Newf(http.StatusInternalServerError, "TRAE_LOGIN_RANDOM_FAILED", "generate machine id failed: %v", err)
 		}
 	}
-	port, err := newTraeCallbackPort()
-	if err != nil {
-		return nil, infraerrors.Newf(http.StatusInternalServerError, "TRAE_LOGIN_RANDOM_FAILED", "allocate callback port failed: %v", err)
+	// 自动回调：从端口池挑空闲端口并启动临时监听（对齐 JoyCode 免粘贴范式）。
+	// 监听失败不阻断登录——降级为纯粘贴模式（callbackPort=0），前端照常可用。
+	// 授权 URL 的 auth_callback_url 指向该端口：授权完成后浏览器 302 到
+	// http://127.0.0.1:<port>/authorize?...，部署侧端口映射把回跳送进容器。
+	var (
+		callbackPort     int
+		callbackListener net.Listener
+		authKey          string
+	)
+	if port, listener, listenErr := s.startCallbackListener(); listenErr == nil {
+		callbackPort = port
+		callbackListener = listener
+		// authKey 仅作回显/排查用（上游回跳不回显它，会话绑定靠端口 1:1 反查）。
+		authKey = doubaoRandomHex(24)
 	}
-	callbackURL := fmt.Sprintf("http://127.0.0.1:%d/authorize", port)
+	callbackURL := fmt.Sprintf("http://127.0.0.1:%d/authorize", callbackPort)
 
 	creds := TraeCredentials{Realm: realm, ClientID: strings.TrimSpace(clientID)}
 	proxyURL := s.oauth.resolveProxyURL(ctx, proxyID)
@@ -249,26 +297,35 @@ func (s *TraeLoginService) StartLoginWithOptions(ctx context.Context, opts TraeL
 
 	loginID := "trae-login-" + traceID
 	deadline := time.Now().Add(traeLoginPendingTTL)
+	// 监听登记与会话登记必须在同一次持锁内完成：分两步时，先起的 serveCallback
+	// goroutine 可能在会话挂进 pending 之前就收到浏览器回跳（loginIDByCallbackPort
+	// 查不到会话 → 404），或登记前的空窗被并发 GC 误关（对齐 JoyCode 同款纪律）。
 	s.mu.Lock()
 	for id, p := range s.pending {
 		if time.Now().After(p.Deadline) {
-			delete(s.pending, id)
+			s.releaseSessionLocked(id, p)
 		}
+	}
+	if callbackListener != nil {
+		s.listeners[callbackPort] = callbackListener
 	}
 	s.pending[loginID] = &traeLoginPending{
 		Realm: realm, ClientID: traeOAuthClientID(creds), LoginTraceID: traceID,
 		CodeVerifier: verifier, DeviceID: deviceID, MachineID: machineID,
 		LoginHost: loginHost, ProxyID: proxyID, Deadline: deadline,
+		CallbackPort: callbackPort,
 	}
 	s.mu.Unlock()
 
 	return &TraeLoginStartResult{
-		LoginID:   loginID,
-		LoginURL:  verificationURI,
-		Callback:  fmt.Sprintf("http://127.0.0.1:%d/authorize?", port),
-		ExpiresAt: deadline.Unix(),
-		DeviceID:  deviceID,
-		MachineID: machineID,
+		LoginID:      loginID,
+		LoginURL:     verificationURI,
+		Callback:     fmt.Sprintf("http://127.0.0.1:%d/authorize?", callbackPort),
+		ExpiresAt:    deadline.Unix(),
+		DeviceID:     deviceID,
+		MachineID:    machineID,
+		CallbackPort: callbackPort,
+		AuthKey:      authKey,
 	}, nil
 }
 
@@ -286,7 +343,9 @@ func (s *TraeLoginService) SubmitCallback(ctx context.Context, loginID, pastedUR
 	session, found := s.pending[loginID]
 	expired := found && time.Now().After(session.Deadline)
 	if expired {
-		delete(s.pending, loginID)
+		// 必须连同回调监听一起释放：只删会话会把监听端口泄漏到下一次 StartLogin
+		// 的 GC，端口池会被耗尽。
+		s.releaseSessionLocked(loginID, session)
 	}
 	s.mu.Unlock()
 	// 区分两种失败（前端文案不同）：过期可以确定地告诉用户「重新发起」；
@@ -331,13 +390,302 @@ func (s *TraeLoginService) SubmitCallback(ctx context.Context, loginID, pastedUR
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	delete(s.pending, loginID)
-	s.mu.Unlock()
+	s.finishSession(loginID, session)
 	return result, nil
 }
 
-// CancelLogin 主动结束一次登录会话（幂等）。
+// ---------------------------------------------------------------------------
+// 自动回调（免粘贴）：临时监听 + 轮询（对齐 joycode_login_service 同名机制）
+// ---------------------------------------------------------------------------
+
+// TraeCallbackResult 自动回调处理结果（供单测断言，不落 HTTP）。
+type TraeCallbackResult struct {
+	Status  int    `json:"status"`
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+}
+
+// PollLogin 轮询一次登录结果（前端每 ~2.5s 调一次）：
+//   - completed → 返回凭据（会话一次性消费）；
+//   - pending   → 用户尚未在浏览器完成登录（或回调换票仍在途）；
+//   - 会话不存在/已过期 → 404/410（前端停轮询）。
+//
+// 回调换票失败（PollErr 非空）时直接上抛该错误，避免前端空转到超时。
+func (s *TraeLoginService) PollLogin(loginID string) (*TraeLoginResult, error) {
+	if s == nil || s.oauth == nil {
+		return nil, infraerrors.New(http.StatusInternalServerError, "TRAE_LOGIN_NOT_CONFIGURED", "trae login service is not configured")
+	}
+	loginID = strings.TrimSpace(loginID)
+	if loginID == "" {
+		return nil, infraerrors.New(http.StatusBadRequest, "TRAE_LOGIN_ID_REQUIRED", "login_id is required")
+	}
+	s.mu.Lock()
+	session, found := s.pending[loginID]
+	expired := found && time.Now().After(session.Deadline)
+	if expired {
+		s.releaseSessionLocked(loginID, session)
+	}
+	// 会话字段（Completed / Result / PollErr）由回调 goroutine 写入，必须在
+	// 持锁时快照，否则与回调并发时构成数据竞争。
+	var (
+		pollErr error
+		result  *TraeLoginResult
+	)
+	if found && !expired && session != nil {
+		pollErr = session.PollErr
+		result = session.Result
+	}
+	s.mu.Unlock()
+	if expired {
+		return nil, infraerrors.New(http.StatusGone, "TRAE_LOGIN_EXPIRED", "login session expired, restart login")
+	}
+	if !found {
+		return nil, infraerrors.New(http.StatusNotFound, "TRAE_LOGIN_NOT_FOUND", "login session not found (service restarted or already completed), restart login")
+	}
+	if pollErr != nil {
+		return nil, pollErr
+	}
+	if result == nil {
+		return &TraeLoginResult{Status: "pending"}, nil
+	}
+	// 一次性消费：成功即停监听并删会话。
+	s.finishSession(loginID, session)
+	return result, nil
+}
+
+// HandleCallback 处理打到自动回调端口的浏览器回跳（GET /authorize?...）。
+// loginID 由 serveCallback 按回调端口反查（上游回跳不回显 login_id）。
+// 校验 traceID 后走与粘贴路径完全一致的 completeLogin 换票，成功后会话置
+// completed（前端轮询即取到凭据）。返回给浏览器的页面只是「可关闭本窗口」提示。
+//
+// traceID 校验放宽为「带了且不匹配才拒」：上游多数形态会回显发起值，个别
+// 登录形态缺省（SubmitCallback 同款口径）；端口本身即会话绑定（1:1 临时监听）。
+func (s *TraeLoginService) HandleCallback(loginID string, query url.Values) TraeCallbackResult {
+	if s == nil || s.oauth == nil {
+		return TraeCallbackResult{Status: http.StatusInternalServerError, Message: "service not available"}
+	}
+	// 已完成的会话对任何后续回跳都直接回成功页，杜绝重复换票/覆盖终态
+	//（换票成功后用户可能刷新结果页或浏览器补发请求）。
+	s.mu.Lock()
+	session, found := s.pending[loginID]
+	var (
+		traceID   string
+		proxyID   *int64
+		completed bool
+	)
+	if found {
+		traceID, proxyID = session.LoginTraceID, session.ProxyID
+		completed = session.Completed
+	}
+	s.mu.Unlock()
+	if !found {
+		return TraeCallbackResult{Status: http.StatusNotFound, Message: "login session not found or expired"}
+	}
+	if completed {
+		return TraeCallbackResult{Status: http.StatusOK, OK: true, Message: "login completed"}
+	}
+	if v := strings.TrimSpace(query.Get("loginTraceID")); v != "" && traceID != "" && v != traceID {
+		return TraeCallbackResult{Status: http.StatusForbidden, Message: "callback belongs to another login"}
+	}
+	for _, key := range []string{"error", "error_code", "err", "errorCode"} {
+		if v := strings.TrimSpace(query.Get(key)); v != "" {
+			desc := strings.TrimSpace(query.Get("error_description"))
+			s.setCallbackPollErr(loginID, infraerrors.Newf(http.StatusBadRequest, "TRAE_LOGIN_CALLBACK_ERROR", "authorization failed: %s %s", v, desc))
+			return TraeCallbackResult{Status: http.StatusBadRequest, Message: "authorization failed: " + v}
+		}
+	}
+	if ir := strings.ToLower(strings.TrimSpace(query.Get("isRedirect"))); ir == "false" || ir == "0" || ir == "no" {
+		s.setCallbackPollErr(loginID, infraerrors.New(http.StatusBadRequest, "TRAE_LOGIN_CALLBACK_ERROR", "authorization was cancelled or rejected upstream"))
+		return TraeCallbackResult{Status: http.StatusBadRequest, Message: "authorization cancelled"}
+	}
+	// 复用粘贴路径的完整解析（错误文案/截断提示/authCodeInfo 解码全在那一份里）：
+	// 把回调请求行拼回完整 URL 交给 traeParseCallbackURL。
+	callbackURL := "http://127.0.0.1:1/authorize"
+	if raw := query.Encode(); raw != "" {
+		callbackURL += "?" + raw
+	}
+	params, err := traeParseCallbackURL(callbackURL)
+	if err != nil {
+		s.setCallbackPollErr(loginID, infraerrors.Newf(http.StatusBadRequest, "TRAE_LOGIN_CALLBACK_INVALID", "%v", err))
+		return TraeCallbackResult{Status: http.StatusBadRequest, Message: err.Error()}
+	}
+	if params.errMsg != "" {
+		s.setCallbackPollErr(loginID, infraerrors.Newf(http.StatusBadRequest, "TRAE_LOGIN_CALLBACK_ERROR", "authorization failed: %s", params.errMsg))
+		return TraeCallbackResult{Status: http.StatusBadRequest, Message: "authorization failed: " + params.errMsg}
+	}
+	if params.authCode == "" && params.refreshToken == "" {
+		s.setCallbackPollErr(loginID, infraerrors.New(http.StatusBadRequest, "TRAE_LOGIN_NO_CODE", "callback carried no authCode/refreshToken"))
+		return TraeCallbackResult{Status: http.StatusBadRequest, Message: "callback carried no authCode/refreshToken"}
+	}
+	// 换票在后台 goroutine 之外同步做（回调连接 10s deadline 内完成）：失败置
+	// 终态 PollErr，前端轮询即取到原因并转粘贴兜底。
+	result, err := s.completeLogin(context.Background(), session, params, s.oauth.resolveProxyURL(context.Background(), proxyID))
+	if err != nil {
+		s.setCallbackPollErr(loginID, err)
+		return TraeCallbackResult{Status: http.StatusBadGateway, Message: err.Error()}
+	}
+	s.mu.Lock()
+	if session, ok := s.pending[loginID]; ok {
+		session.Completed = true
+		session.Result = result
+		session.PollErr = nil
+	}
+	s.mu.Unlock()
+	return TraeCallbackResult{Status: http.StatusOK, OK: true, Message: "login completed"}
+}
+
+// setCallbackPollErr 把自动回调的失败原因写进会话终态（幂等；会话已消失则忽略）。
+// 已经成功（Completed/Result 已置位）的会话绝不允许再被失败覆盖：回跳成功后
+// 浏览器的任何后续请求（重开页、favicon、探测）都不该把已换到的凭据打回失败态。
+func (s *TraeLoginService) setCallbackPollErr(loginID string, err error) {
+	s.mu.Lock()
+	if session, ok := s.pending[loginID]; ok && !session.Completed {
+		session.PollErr = err
+		session.Result = nil
+	}
+	s.mu.Unlock()
+}
+
+// startCallbackListener 从端口池挑一个空闲端口并启动临时回调监听（后台 goroutine
+// 处理请求）。全部端口被占或系统不允许监听时返回错误（调用方降级为纯粘贴模式）。
+func (s *TraeLoginService) startCallbackListener() (int, net.Listener, error) {
+	for port := traeCallbackPortBase; port < traeCallbackPortBase+traeCallbackPortSpan; port++ {
+		listener, err := net.Listen("tcp", "0.0.0.0:"+strconv.Itoa(port))
+		if err != nil {
+			continue
+		}
+		go s.serveCallback(listener, port)
+		return port, listener, nil
+	}
+	return 0, nil, fmt.Errorf("no free callback port in %d-%d",
+		traeCallbackPortBase, traeCallbackPortBase+traeCallbackPortSpan-1)
+}
+
+// serveCallback 在回调端口上循环处理浏览器回跳请求。Trae 回跳是
+// GET /authorize?...，浏览器附带的 favicon 等杂散请求直接忽略。
+// listener 被 Close 后循环自然退出。
+func (s *TraeLoginService) serveCallback(listener net.Listener, port int) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go s.handleCallbackConn(conn, port)
+	}
+}
+
+func (s *TraeLoginService) handleCallbackConn(conn net.Conn, port int) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	req, err := http.ReadRequest(bufio.NewReader(conn))
+	if err != nil || req.Method != http.MethodGet {
+		return
+	}
+	// 只认真正的授权回跳 GET /authorize?...。浏览器渲染结果页后会顺带请求
+	// /favicon.ico 等无 query 的杂散资源；若也送进 HandleCallback，会用
+	// 「no query parameters」错误触发 setCallbackPollErr，把刚刚换票成功的
+	// Result 清空、会话标成失败——前端 poll 随即拿到 400，表现为「登录全报
+	// pasted URL carries no query parameters」。这里按 path + query 双重过滤，
+	// 杂散请求回一个最小空响应（避免客户端 EOF），绝不触碰会话状态。
+	writeNoContent := func() {
+		resp := &http.Response{
+			StatusCode: http.StatusNoContent,
+			Proto:      "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+			Header:        http.Header{},
+			Body:          http.NoBody,
+			ContentLength: 0,
+		}
+		_ = resp.Write(conn)
+	}
+	if req.URL.Path != "/authorize" || strings.TrimSpace(req.URL.RawQuery) == "" {
+		writeNoContent()
+		return
+	}
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil || len(query) == 0 {
+		writeNoContent()
+		return
+	}
+	loginID := s.loginIDByCallbackPort(port)
+	result := s.HandleCallback(loginID, query)
+	body := traeCallbackHTML(result)
+	resp := &http.Response{
+		StatusCode:    result.Status,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}
+	resp.Header.Set("Content-Type", "text/html; charset=utf-8")
+	_ = resp.Write(conn)
+}
+
+// loginIDByCallbackPort 反查占用某回调端口的登录会话（上游回跳不带 login_id）。
+func (s *TraeLoginService) loginIDByCallbackPort(port int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for loginID, session := range s.pending {
+		if session != nil && session.CallbackPort == port {
+			return loginID
+		}
+	}
+	return ""
+}
+
+// releaseSessionLocked 删除会话并关闭其自动回调监听（调用方需持有 s.mu）。
+func (s *TraeLoginService) releaseSessionLocked(loginID string, session *traeLoginPending) {
+	delete(s.pending, loginID)
+	if session == nil || session.CallbackPort <= 0 {
+		return
+	}
+	if listener, ok := s.listeners[session.CallbackPort]; ok {
+		delete(s.listeners, session.CallbackPort)
+		_ = listener.Close()
+	}
+}
+
+// finishSession 结束一次登录会话（停自动回调监听 + 删除会话），幂等。
+func (s *TraeLoginService) finishSession(loginID string, session *traeLoginPending) {
+	s.mu.Lock()
+	s.releaseSessionLocked(loginID, session)
+	s.mu.Unlock()
+}
+
+// traeCallbackHTML 回调成功/失败时回给浏览器的极简提示页。
+func traeCallbackHTML(result TraeCallbackResult) string {
+	if result.OK {
+		return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Trae 登录</title></head>" +
+			"<body style=\"font-family:sans-serif;padding:40px;text-align:center\">" +
+			"<h2>Trae 登录成功</h2><p>凭据已自动回填到管理台，可以关闭本窗口。</p></body></html>"
+	}
+	return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Trae 登录</title></head>" +
+		"<body style=\"font-family:sans-serif;padding:40px;text-align:center\">" +
+		"<h2>Trae 登录未完成</h2><p>" + traeEscapeCallbackText(result.Message) + "</p>" +
+		"<p>请回到管理台重试，或把浏览器地址栏链接粘贴回来完成登录。</p></body></html>"
+}
+
+func traeEscapeCallbackText(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '&':
+			b.WriteString("&amp;")
+		case '"':
+			b.WriteString("&quot;")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// CancelLogin 主动结束一次登录会话（幂等；同时停掉自动回调监听）。
 func (s *TraeLoginService) CancelLogin(loginID string) error {
 	if s == nil {
 		return infraerrors.New(http.StatusInternalServerError, "TRAE_LOGIN_NOT_CONFIGURED", "trae login service is not configured")
@@ -347,8 +695,17 @@ func (s *TraeLoginService) CancelLogin(loginID string) error {
 		return infraerrors.New(http.StatusBadRequest, "TRAE_LOGIN_ID_REQUIRED", "login_id is required")
 	}
 	s.mu.Lock()
+	session := s.pending[loginID]
 	delete(s.pending, loginID)
+	var listener net.Listener
+	if session != nil && session.CallbackPort > 0 {
+		listener = s.listeners[session.CallbackPort]
+		delete(s.listeners, session.CallbackPort)
+	}
 	s.mu.Unlock()
+	if listener != nil {
+		_ = listener.Close()
+	}
 	return nil
 }
 

@@ -1504,6 +1504,12 @@ func isNonRetryableRefreshError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	// WorkBuddy refresh_token 被上游撤销（12153）：上游明文宣告不可自愈，必须与
+	// invalid_grant 同级直接标 error，不能走重试盲打已死的票（2026-12-21 批量 401 事件）。
+	// 用哨兵而非文案匹配：12153 的响应体未必携带 "invalid_grant" 字面。
+	if isWorkbuddyRefreshTokenRevokedError(err) {
+		return true
+	}
 	nonRetryable := []string{
 		"invalid_grant",             // refresh_token 已失效
 		"invalid_refresh_token",     // refresh_token 无效, team 账号工作区被删除会出现

@@ -159,6 +159,19 @@ func qoderSpreadSettingsFrom(cfg *config.Config) spreadSettings {
 	})
 }
 
+// doubaoSpreadSettingsFrom 从 gateway.doubao.* 折算错峰参数。
+func doubaoSpreadSettingsFrom(cfg *config.Config) spreadSettings {
+	if cfg == nil {
+		return normalizeSpreadSettings(spreadTuning{})
+	}
+	db := cfg.Gateway.Doubao
+	return normalizeSpreadSettings(spreadTuning{
+		WindowSeconds: db.SpreadWindowSeconds,
+		GapMinSeconds: db.AccountGapMinSeconds,
+		GapMaxSeconds: db.AccountGapMaxSeconds,
+	})
+}
+
 // spreadRunOutcome 单账号执行结果分类（决定统计口径，不参与业务判定）。
 type spreadRunOutcome int
 

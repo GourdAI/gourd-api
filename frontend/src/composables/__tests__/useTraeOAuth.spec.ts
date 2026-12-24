@@ -4,11 +4,13 @@ const {
   showErrorMock,
   startTraeOAuthLoginMock,
   submitTraeOAuthCallbackMock,
+  pollTraeOAuthLoginMock,
   cancelTraeOAuthLoginMock,
 } = vi.hoisted(() => ({
   showErrorMock: vi.fn(),
   startTraeOAuthLoginMock: vi.fn(),
   submitTraeOAuthCallbackMock: vi.fn(),
+  pollTraeOAuthLoginMock: vi.fn(),
   cancelTraeOAuthLoginMock: vi.fn(),
 }))
 
@@ -30,7 +32,8 @@ vi.mock('vue-i18n', () => ({
         'admin.accounts.trae.oauth.errors.TRAE_LOGIN_NOT_FOUND':
           '登录会话不存在（服务可能已重启），请重新发起登录。',
         'admin.accounts.trae.oauth.errors.TRAE_LOGIN_EXPIRED':
-          '登录会话已过期，请重新发起登录并尽快完成操作。'
+          '登录会话已过期，请重新发起登录并尽快完成操作。',
+        'admin.accounts.trae.oauth.autoFailed': '自动回调换票失败，请改用粘贴方式完成登录。'
       }
       // extractI18nErrorMessage 会先查 `<namespace>.<REASON>`：命中返回译文，
       // 未命中返回 key 本身，以此驱动回落到 err.message。
@@ -47,6 +50,7 @@ vi.mock('@/api/admin', () => ({
     trae: {
       startTraeOAuthLogin: startTraeOAuthLoginMock,
       submitTraeOAuthCallback: submitTraeOAuthCallbackMock,
+      pollTraeOAuthLogin: pollTraeOAuthLoginMock,
       cancelTraeOAuthLogin: cancelTraeOAuthLoginMock
     }
   }
@@ -382,6 +386,132 @@ describe('useTraeOAuth.submitCallback', () => {
       expect(result).toBeNull()
       expect(oauth.error.value).toBe('登录会话已过期，请重新发起')
       expect(submitTraeOAuthCallbackMock).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('useTraeOAuth.autoCallbackPolling', () => {
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('polls for credentials when callback_port>0 and auto-fills on completion', async () => {
+    vi.useFakeTimers()
+    try {
+      startTraeOAuthLoginMock.mockResolvedValueOnce(
+        authUrlPayload({ callback_port: 39215 })
+      )
+      pollTraeOAuthLoginMock.mockResolvedValue({ status: 'pending' })
+      const onSucceeded = vi.fn()
+      const oauth = useTraeOAuth(onSucceeded)
+
+      await oauth.startLogin('cn')
+
+      expect(oauth.callbackPort.value).toBe(39215)
+      // 首个轮询要等一个间隔（2.5s）才发出
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(pollTraeOAuthLoginMock).toHaveBeenCalledWith({ login_id: 'lid-1' })
+
+      // 服务端截获回调换票成功 → 下一轮 poll 一次性拿到凭据
+      pollTraeOAuthLoginMock.mockResolvedValueOnce({
+        status: 'completed',
+        credentials: {
+          access_token: 'at-auto',
+          refresh_token: 'rt-auto',
+          device_id: 'd-auto',
+          machine_id: 'm-auto'
+        },
+        account_name: 'auto-user'
+      })
+      await vi.advanceTimersByTimeAsync(2500)
+
+      expect(oauth.autoCompleted.value).toBe(true)
+      expect(onSucceeded).toHaveBeenCalledTimes(1)
+      expect(onSucceeded.mock.calls[0]?.[0]).toMatchObject({ access_token: 'at-auto' })
+      expect(onSucceeded.mock.calls[0]?.[1]).toBe('auto-user')
+      // 会话即作废：清空 login_id 与设备号同步为换票后的真值
+      expect(oauth.loginId.value).toBe('')
+      expect(oauth.deviceId.value).toBe('d-auto')
+      expect(oauth.machineId.value).toBe('m-auto')
+
+      const pollsAfterComplete = pollTraeOAuthLoginMock.mock.calls.length
+      await vi.advanceTimersByTimeAsync(10_000)
+      // 完成后不得再轮询（一次性消费）
+      expect(pollTraeOAuthLoginMock).toHaveBeenCalledTimes(pollsAfterComplete)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the paste fallback usable when the upstream exchange fails (autoFailed)', async () => {
+    vi.useFakeTimers()
+    try {
+      startTraeOAuthLoginMock.mockResolvedValueOnce(authUrlPayload({ callback_port: 39216 }))
+      pollTraeOAuthLoginMock.mockRejectedValueOnce({
+        status: 502,
+        reason: 'TRAE_EXCHANGE_FAILED',
+        message: 'exchange rejected'
+      })
+      const oauth = useTraeOAuth()
+
+      await oauth.startLogin('cn')
+      await vi.advanceTimersByTimeAsync(2500)
+
+      expect(oauth.autoFailed.value).toBe(true)
+      // 会话仍有效：倒计时不清零，粘贴兜底还能继续用
+      expect(oauth.expired.value).toBe(false)
+      expect(oauth.remainingMs.value).toBeGreaterThan(0)
+      expect(oauth.error.value).toBe('exchange rejected')
+
+      const pollsAfterFail = pollTraeOAuthLoginMock.mock.calls.length
+      await vi.advanceTimersByTimeAsync(10_000)
+      // 换票失败后继续空轮询只会拿到同一个错误：必须停
+      expect(pollTraeOAuthLoginMock).toHaveBeenCalledTimes(pollsAfterFail)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('treats a 404 gone session during polling as expired and stops', async () => {
+    vi.useFakeTimers()
+    try {
+      startTraeOAuthLoginMock.mockResolvedValueOnce(authUrlPayload({ callback_port: 39217 }))
+      pollTraeOAuthLoginMock.mockRejectedValueOnce({
+        status: 410,
+        reason: 'TRAE_LOGIN_EXPIRED',
+        message: 'login session expired'
+      })
+      const oauth = useTraeOAuth()
+
+      await oauth.startLogin('cn')
+      await vi.advanceTimersByTimeAsync(2500)
+
+      expect(oauth.expired.value).toBe(true)
+      // 轮询路径走 extractApiErrorMessage：优先透出上游 message（与粘贴路径的
+      // extractI18nErrorMessage 口径不同），这里钉住「会话已终止 + 停轮询」的行为。
+      expect(oauth.error.value).toBe('login session expired')
+
+      const pollsAfterGone = pollTraeOAuthLoginMock.mock.calls.length
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(pollTraeOAuthLoginMock).toHaveBeenCalledTimes(pollsAfterGone)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not poll at all when the backend could not start a listener (callback_port=0)', async () => {
+    vi.useFakeTimers()
+    try {
+      startTraeOAuthLoginMock.mockResolvedValueOnce(authUrlPayload())
+      const oauth = useTraeOAuth()
+
+      await oauth.startLogin('cn')
+      await vi.advanceTimersByTimeAsync(10_000)
+
+      expect(oauth.callbackPort.value).toBe(0)
+      expect(pollTraeOAuthLoginMock).not.toHaveBeenCalled()
     } finally {
       vi.useRealTimers()
     }

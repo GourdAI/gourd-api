@@ -1254,6 +1254,8 @@ function generateRoutedCodexFiles(
     workbuddy: 'glm-5.3',
     qoder: 'auto',
     trae: 'auto',
+    joycode: 'GLM-5.3-agent',
+    deveco: 'auto',
     composite: 'gpt-5.5'
   }
   const preferredModel = preferredModels[platform] || ''
@@ -1272,6 +1274,8 @@ function generateRoutedCodexFiles(
     workbuddy: 'WorkBuddy',
     qoder: 'Qoder',
     trae: 'Trae',
+    joycode: 'JoyCode',
+    deveco: 'DevEco Code',
     composite: 'Composite'
   }
   const label = labels[platform]

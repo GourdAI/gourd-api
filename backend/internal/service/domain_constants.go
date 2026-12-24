@@ -52,6 +52,9 @@ const (
 	PlatformWorkbuddy  = domain.PlatformWorkbuddy
 	PlatformQoder      = domain.PlatformQoder
 	PlatformTrae       = domain.PlatformTrae
+	PlatformJoycode    = domain.PlatformJoycode
+	PlatformDoubao     = domain.PlatformDoubao
+	PlatformDevEco     = domain.PlatformDevEco
 	PlatformComposite  = domain.PlatformComposite
 	// PlatformKiro is retained for unsupported-platform threshold tests and legacy
 	// account rows. Scheduling-threshold evaluation never pauses kiro accounts.
@@ -108,6 +111,12 @@ const (
 	DefaultTraeGlobalBillingBaseURL = "https://api.trae.ai"
 	DefaultTraeOAuthBaseURL         = "https://api.trae.com.cn"
 	DefaultTraeGlobalOAuthBaseURL   = "https://api-sg-central.trae.ai"
+	// JoyCode color 网关（京东 JoyCode 桌面端聊天唯一出站域）：
+	// 聊天路径为 {base}/api?appid=joycode_ide&functionId=chat_completions&t=<ms>&sign=<hmac>。
+	DefaultJoycodeBaseURL = "https://api-ai.jd.com"
+	// DevEco Code MaaS 网关（华为 DevEco Code 唯一出站域，逆向自 deveco-code huawei-endpoints.json）：
+	// 聊天路径为 {base}/sse/codeGenie/maas/v2/chat/completions（Bearer accessToken）。
+	DefaultDevEcoBaseURL = "https://cn.devecostudio.huawei.com"
 )
 
 // 国产供应商 Anthropic 协议端点的默认 base_url（上游路径为 {base}/v1/messages）。
@@ -153,9 +162,24 @@ func IsTrae(platform string) bool {
 	return platform == PlatformTrae
 }
 
+// IsJoycode 报告 platform 是否为 JoyCode 平台。
+func IsJoycode(platform string) bool {
+	return platform == PlatformJoycode
+}
+
+// IsDoubao 报告 platform 是否为豆包工作平台。
+func IsDoubao(platform string) bool {
+	return platform == PlatformDoubao
+}
+
 // IsQoderPlatform 报告账号是否为 Qoder 平台（receiver 形式，风格对齐 IsWorkbuddy）。
 func (a *Account) IsQoderPlatform() bool {
 	return a != nil && a.Platform == PlatformQoder
+}
+
+// IsDoubao 报告账号是否为豆包工作平台（receiver 形式，风格对齐 IsQoderPlatform）。
+func (a *Account) IsDoubao() bool {
+	return a != nil && a.Platform == PlatformDoubao
 }
 
 // IsMultiProtocolAPIKeyProvider 报告 platform 是否为多协议 API Key 网关
@@ -181,6 +205,9 @@ var AllowedQuotaPlatforms = []string{
 	PlatformWorkbuddy,
 	PlatformQoder,
 	PlatformTrae,
+	PlatformJoycode,
+	PlatformDoubao,
+	PlatformDevEco,
 }
 
 // AllowedSchedulingThresholdPlatforms 是允许设置账号自动停调阈值的平台列表。

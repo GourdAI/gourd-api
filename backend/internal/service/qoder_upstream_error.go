@@ -120,6 +120,31 @@ const qoderModelResourceLimitSubCode = "RESOURCE_LIMIT"
 // 即自然放行。
 const qoderModelResourceLimitCooldown = 5 * time.Minute
 
+// qoderResourceLimitInBandRetryBudget 10605 RESOURCE_LIMIT 的「同号等待重试」
+// 预算（2026-11-17 用户报障后新增）。
+//
+// 背景：免费额度调用 qmodel_latest 时上游会返回 retryAfterSeconds=60 的
+// RESOURCE_LIMIT（serviceAvailable=false）。修复前直接写 (账号,模型) 5min 冷却
+// 并把 429 交给客户端——绝大多数 SDK 不会在 5min 后重试，用户看到的就是「积分
+// 有但调用全失败」。修复后客户端层会在同一个账号上等待上游给的秒数再重发，
+// 让这一次请求有机会在等待窗口内成功。
+//
+// 预算口径（用户拍板「限窗等待+重试」）：
+//   - 最多重试 1 次（qoderResourceLimitInBandRetryMax=1），只等一个 retryAfterSeconds；
+//   - 单次等待夹逼到 [5s, 60s]（max 与 qoderQueuedCooldownMax 解耦：这是占着
+//     客户端连接的同步等待，不能照冷却那样放到 10min，否则 SDK 先超时）；
+//   - 等待重试窗口内**不写**模型冷却，否则重试请求会被调度闸门挡下；
+//     预算耗尽后仍按原口径写 5min 冷却兜底。
+//
+// 账号健康：资源池空是模型/请求级因素，与账号健康无关，预算耗尽后只写
+// (账号,模型) 冷却，不做账号级临时停调。
+const (
+	qoderResourceLimitInBandRetryMax     = 1
+	qoderResourceLimitInBandWaitMax      = 60 * time.Second
+	qoderResourceLimitInBandWaitMin      = 5 * time.Second
+	qoderResourceLimitInBandWaitFallback = 30 * time.Second
+)
+
 // qoderModelResourceLimitReason 写入 model_rate_limits 的 reason（排障可见）。
 const qoderModelResourceLimitReason = "qoder_upstream_model_resource_limit"
 
@@ -240,19 +265,63 @@ const (
 
 // qoderParseRetryAfterSeconds 从错误消息文本里取 retryAfterSeconds（仅接受 JSON 对象形态）。
 func qoderParseRetryAfterSeconds(message string) (int, bool) {
-	msg := strings.TrimSpace(message)
-	if msg == "" || !strings.HasPrefix(msg, "{") {
-		return 0, false
-	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(msg), &obj); err != nil {
-		return 0, false
-	}
-	v := qoderInnerRetryAfterSeconds(obj)
+	v := qoderParseRetryAfterSecondsNested(message)
 	if v == nil {
 		return 0, false
 	}
 	return *v, true
+}
+
+// qoderParseRetryAfterSecondsNested 是 retryAfterSeconds 文本解析的单一真相源，
+// 返回 nil 表示字段缺失（与显式给 0 不等价）。
+//
+// 【三层嵌套必须下钻】线上 RESOURCE_LIMIT 样本是「403 信封 → 中层 code/message/
+// subCode → 内层 retryAfterSeconds/modelKey/serviceAvailable」三层：信封分支
+// 只把中层串存进 Message，retryAfterSeconds 住在中层 message 的内层串里。
+// 只看顶层会把上游明说的 60s 丢成回落值（与 qoderQueuedPayloadFields 对
+// subCode/modelKey 的下钻口径对齐）。
+func qoderParseRetryAfterSecondsNested(message string) *int {
+	msg := strings.TrimSpace(message)
+	if msg == "" || !strings.HasPrefix(msg, "{") {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(msg), &obj); err != nil {
+		return nil
+	}
+	if v := qoderInnerRetryAfterSeconds(obj); v != nil {
+		return v
+	}
+	if inner, ok := obj["message"].(string); ok {
+		if innerObj := qoderQueuedPayloadObject(inner); innerObj != nil {
+			return qoderInnerRetryAfterSeconds(innerObj)
+		}
+	}
+	return nil
+}
+
+// qoderResourceLimitWait 把 10605 RESOURCE_LIMIT 的上游等待秒数夹逼成同步重试预算
+// [5s, 60s]。字段缺失（包括三层嵌套都取不到）时回落 30s——宁可多等一会儿，也
+// 不要在资源池刚空时立刻回灌把队列顶得更高。上限与 qoderQueuedCooldownMax
+// （10min）刻意解耦：那是后台冷却，这里是占着客户端连接的同步等待。
+func qoderResourceLimitWait(retryAfterSeconds *int, message string) time.Duration {
+	seconds, present := 0, false
+	if retryAfterSeconds != nil {
+		seconds, present = *retryAfterSeconds, true
+	} else if parsed := qoderParseRetryAfterSecondsNested(message); parsed != nil {
+		seconds, present = *parsed, true
+	}
+	if !present {
+		return qoderResourceLimitInBandWaitFallback
+	}
+	d := time.Duration(seconds) * time.Second
+	if d < qoderResourceLimitInBandWaitMin {
+		return qoderResourceLimitInBandWaitMin
+	}
+	if d > qoderResourceLimitInBandWaitMax {
+		return qoderResourceLimitInBandWaitMax
+	}
+	return d
 }
 
 // qoderQueuedCooldown 排队类错误的避让时长（已夹逼到 [5s, 10min]）。

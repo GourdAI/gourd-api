@@ -34,11 +34,13 @@ import (
 
 func TestWorkbuddyUAForRealm(t *testing.T) {
 	t.Parallel()
-	// 版本从 5.5.4/2.137.1 抬到 5.9.3/2.165.0：陈旧且全池同一个版本号是静态识别键。
-	require.Equal(t, "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", workbuddyUAFor("cn"))
-	require.Equal(t, "WorkBuddy/5.9.3 WorkBuddy AI/5.9.3 CLI/2.165.0", workbuddyUAFor("global"))
+	// 版本 2026-12-23 抬到 5.13.1/2.185.0（CN 当前分发包，真机 UA 双证）：
+	// 陈旧且全池同一个版本号是静态识别键。
+	require.Equal(t, "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0", workbuddyUAFor("cn"))
+	require.Equal(t, "WorkBuddy/5.13.1 WorkBuddy AI/5.13.1 CLI/2.185.0", workbuddyUAFor("global"))
 	require.Equal(t, workbuddyUAFor("cn"), workbuddyUAFor(""), "空 realm 按 CN 处理")
 	require.NotContains(t, workbuddyUAFor("cn"), "5.5.4", "不得再送陈旧版本段")
+	require.NotContains(t, workbuddyUAFor("cn"), "5.9.3", "不得再送陈旧版本段 5.9.3")
 }
 
 func TestWorkbuddyCommonHeadersNoFabricatedIdentity(t *testing.T) {
@@ -50,16 +52,21 @@ func TestWorkbuddyCommonHeadersNoFabricatedIdentity(t *testing.T) {
 
 	require.Equal(t, "application/json", req.Header.Get("Content-Type"))
 	require.Equal(t, "application/json, text/plain, */*", req.Header.Get("Accept"))
-	require.Equal(t, "XMLHttpRequest", req.Header.Get("X-Requested-With"))
-	require.Equal(t, "https://www.codebuddy.cn", req.Header.Get("Origin"))
-	require.Equal(t, "https://www.codebuddy.cn/", req.Header.Get("Referer"))
+	require.Equal(t, "gzip, compress, deflate, br", req.Header.Get("Accept-Encoding"),
+		"RPC 链真机四段声明（与官方夹具逐字节一致）")
+	// 【2026-12-23 真机对齐】RPC 层（node fetch）真机不发 Origin/Referer/XRW/AL/
+	// x-codebuddy-request（chat 专属头由 applyWorkbuddyChatHeaders 补发）。
+	require.Empty(t, req.Header.Get("X-Requested-With"), "RPC 层真机不发 X-Requested-With")
+	require.Empty(t, req.Header.Get("Origin"), "真机 RPC 层不发 Origin")
+	require.Empty(t, req.Header.Get("Referer"), "真机 RPC 层不发 Referer")
+	require.Empty(t, req.Header.Get("Accept-Language"), "真机 RPC 层不发 Accept-Language")
+	require.Empty(t, req.Header.Get("X-CodeBuddy-Request"), "x-codebuddy-request 仅 chat 携带")
 	require.Equal(t, workbuddyUAFor("cn"), req.Header.Get("User-Agent"))
-
-	// 【保留项】官方 applyGatewayHeaders 逐字发；不得被当成「剔除自造头」而误删。
-	require.Equal(t, "1", req.Header.Get("X-CodeBuddy-Request"),
-		"x-codebuddy-request 是官方头，必须保留（本次一度误删）")
-	require.Equal(t, "zh-CN,zh;q=0.9", req.Header.Get("Accept-Language"),
-		"Accept-Language 保留但取浏览器形状（修复前是裸单标签 zh-CN）")
+	require.Equal(t, "SaaS", req.Header.Get("X-Product"))
+	require.Len(t, req.Header.Get("X-Request-ID"), 32, "X-Request-ID 恒 32 hex 纯随机")
+	require.Equal(t, "5.13.1", req.Header.Get("X-Client-Version"))
+	require.Equal(t, "windows", req.Header.Get("X-Client-Platform"))
+	require.Equal(t, "WorkBuddy", req.Header.Get("X-Client-Product"))
 
 	// 【剔除项】官方不发、且本仓按 uid 派生出永久常量值。
 	require.Empty(t, req.Header.Get("X-Machine-ID"),
@@ -75,7 +82,11 @@ func TestWorkbuddyCommonHeadersAcceptLanguageGlobalShape(t *testing.T) {
 	t.Parallel()
 	req := httptest.NewRequest(http.MethodPost, "https://www.workbuddy.ai/v2/chat/completions", nil)
 	applyWorkbuddyCommonHeaders(req, WorkbuddyCredentials{UID: "u"}, &Account{ID: 1, Platform: PlatformWorkbuddy}, "global")
-	require.Equal(t, "en-US,en;q=0.9", req.Header.Get("Accept-Language"))
+	// 【2026-12-23 真机对齐】RPC 层不发 Accept-Language（真机按操作系统区域，多数请求
+	// 根本不带该头；显式送 en-US 反而是与真机不符的指纹）。
+	require.Empty(t, req.Header.Get("Accept-Language"), "RPC 层真机不发 Accept-Language")
+	// global 的 X-Client-Product 是小写 slug。
+	require.Equal(t, "workbuddy-ai", req.Header.Get("X-Client-Product"))
 }
 
 // TestWorkbuddyCommonHeadersNotConstantAcrossAccounts 剔除设备头后，跨账号可区分性
@@ -109,7 +120,11 @@ func TestWorkbuddyChatHeadersCN(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "https://copilot.tencent.com/v2/chat/completions", nil)
 	applyWorkbuddyChatHeaders(req, creds, account, "cn", workbuddyChatMeta{ConversationRequestID: "0123456789abcdef0123456789abcdef"})
 
-	require.Equal(t, "application/json, text/event-stream", req.Header.Get("Accept"))
+	// 【2026-12-23 真机对齐】chat 链 Accept 收窄为官方值 application/json（照样收 SSE 流）；
+	// chat 是唯一带 XRW / x-codebuddy-request 的业务链（common 层已不再发）。
+	require.Equal(t, "application/json", req.Header.Get("Accept"))
+	require.Equal(t, "XMLHttpRequest", req.Header.Get("X-Requested-With"))
+	require.Equal(t, "1", req.Header.Get("X-CodeBuddy-Request"))
 	require.Equal(t, "Bearer tok-1", req.Header.Get("Authorization"))
 	require.Equal(t, "u-1", req.Header.Get("X-User-Id"))
 	require.Equal(t, "ent-1", req.Header.Get("X-Enterprise-Id"))
@@ -136,7 +151,9 @@ func TestWorkbuddyChatHeadersCN(t *testing.T) {
 	require.NotEmpty(t, req.Header.Get("X-Conversation-ID"))
 	require.NotEmpty(t, req.Header.Get("X-Conversation-Request-ID"))
 	require.NotEmpty(t, req.Header.Get("X-Conversation-Message-ID"))
-	require.Empty(t, req.Header.Get("X-Request-ID"), "X-Request-ID 属身份声明，默认不发")
+	// 【2026-12-23 真机对齐】X-Request-ID 现在是 RPC 层恒发头（真机全链路必带，
+	// 32 hex 纯随机），不再受 usage_identity 开关控制。
+	require.Len(t, req.Header.Get("X-Request-ID"), 32, "X-Request-ID 为 RPC 层恒发头")
 }
 
 func TestWorkbuddyChatHeadersUsageIdentityOn(t *testing.T) {
@@ -163,8 +180,11 @@ func TestWorkbuddyChatHeadersCNFallbacks(t *testing.T) {
 
 	require.Equal(t, "1", req.Header.Get("X-No-Authorization"))
 	require.Equal(t, "1", req.Header.Get("X-No-User-Id"))
-	require.Equal(t, "1", req.Header.Get("X-No-Enterprise-Id"))
-	require.Equal(t, "1", req.Header.Get("X-No-Department-Info"))
+	// 【2026-12-23 真机对齐】桌面端个人号 chat 真机不发 X-No-Enterprise-Id /
+	// X-No-Department-Info 哨兵（那是 CodeBuddy CLI 的约定）；X-Domain 恒发裸主机名。
+	require.Empty(t, req.Header.Get("X-No-Enterprise-Id"), "桌面端形态：只发有值的，不发 CLI 哨兵")
+	require.Empty(t, req.Header.Get("X-No-Department-Info"), "桌面端形态：只发有值的，不发 CLI 哨兵")
+	require.Equal(t, "www.workbuddy.cn", req.Header.Get("X-Domain"), "X-Domain 恒发裸主机名")
 	require.Empty(t, req.Header.Get("Authorization"))
 	require.Empty(t, req.Header.Get("X-User-Id"))
 	require.Empty(t, req.Header.Get("X-Device-Token"), "无 device token 时不注入该头")
@@ -178,12 +198,16 @@ func TestWorkbuddyChatHeadersGlobal(t *testing.T) {
 	applyWorkbuddyChatHeaders(req, creds, account, "global", workbuddyChatMeta{})
 
 	require.Equal(t, workbuddyUAFor("global"), req.Header.Get("User-Agent"))
-	require.Equal(t, "https://www.workbuddy.ai", req.Header.Get("Origin"))
-	require.Equal(t, "https://www.workbuddy.ai/", req.Header.Get("Referer"))
-	require.Equal(t, "en-US,en;q=0.9", req.Header.Get("Accept-Language"), "global 取浏览器形状而非裸 en-US")
-	require.Equal(t, "1", req.Header.Get("X-No-Enterprise-Id"), "global 显式声明无企业")
+	// 【2026-12-23 真机对齐】RPC/chat 出站均不发 Origin/Referer/Accept-Language。
+	require.Empty(t, req.Header.Get("Origin"))
+	require.Empty(t, req.Header.Get("Referer"))
+	require.Empty(t, req.Header.Get("Accept-Language"))
+	// global：企业/域头只发有值的；X-Domain 缺省回落国际域。
 	require.Equal(t, "www.workbuddy.ai", req.Header.Get("X-Domain"))
-	require.Empty(t, req.Header.Get("X-Enterprise-Id"), "global 不携带企业 ID")
+	// 【2026-12-23 真机对齐】global 不再强制丢弃 enterprise_id（旧行为是写死
+	// X-No-Enterprise-Id 哨兵）：只发有值的，与 CN 同口径。
+	require.Equal(t, "ent-should-ignore", req.Header.Get("X-Enterprise-Id"))
+	require.Empty(t, req.Header.Get("X-No-Enterprise-Id"), "桌面端形态：不发 CLI 哨兵")
 }
 
 func TestWorkbuddyConversationHeaderFamily(t *testing.T) {
@@ -205,7 +229,8 @@ func TestWorkbuddyConversationHeaderFamily(t *testing.T) {
 
 	messageID := req.Header.Get("X-Conversation-Message-ID")
 	require.True(t, workbuddyValidTraceID(messageID), "message ID 必须是 32 hex")
-	require.Empty(t, req.Header.Get("X-Request-ID"), "默认关闭身份声明时不发 X-Request-ID")
+	// 【2026-12-23 真机对齐】X-Request-ID 为 RPC 层恒发头，与 usage_identity 无关。
+	require.Len(t, req.Header.Get("X-Request-ID"), 32, "X-Request-ID 为 RPC 层恒发头")
 	require.Equal(t, convReqID, req.Header.Get("X-B3-TraceId"))
 	require.Equal(t, messageID[:16], req.Header.Get("X-B3-SpanId"))
 	require.Equal(t, "1", req.Header.Get("X-B3-Sampled"))
@@ -449,12 +474,60 @@ func TestWorkbuddyRefreshHeaders(t *testing.T) {
 	applyWorkbuddyRefreshHeaders(req, creds, account, "cn")
 
 	require.Equal(t, "rt-1", req.Header.Get("X-Refresh-Token"))
-	// 渠道标识改为参考实现 refreshHeaders 的 "workbuddy"（此前是 "plugin"，字面自报
-	// 插件渠道，正是渠道校验最想看的读数）。
-	require.Equal(t, "workbuddy", req.Header.Get("X-Auth-Refresh-Source"))
+	// 【2026-12-23 真机翻证】X-Auth-Refresh-Source 官方客户端逐字为 "plugin"
+	// （workbuddy2api-panel 按 5.9.3 真机 idx 556 抓包对齐）；此前送 "workbuddy"
+	// 是推理产物，与真机不符。
+	require.Equal(t, "plugin", req.Header.Get("X-Auth-Refresh-Source"))
 	require.Equal(t, "ent-5", req.Header.Get("X-Enterprise-Id"))
 	require.Equal(t, workbuddyUAFor("cn"), req.Header.Get("User-Agent"))
-	require.Equal(t, "1", req.Header.Get("X-CodeBuddy-Request"), "官方头，保留")
+	// 【2026-12-23 真机对齐】refresh 真机不发 x-codebuddy-request（仅 chat 携带）；
+	// 但双发票：Authorization: Bearer <旧AT> 与 X-Refresh-Token 并存，且带
+	// X-User-Id / X-Domain / X-Request-ID。
+	require.Empty(t, req.Header.Get("X-CodeBuddy-Request"), "refresh 真机不发 x-codebuddy-request")
+	require.Empty(t, req.Header.Get("Authorization"), "无 access_token 时不发 Authorization")
+	require.Equal(t, "u-5", req.Header.Get("X-User-Id"))
+	require.Equal(t, "www.workbuddy.cn", req.Header.Get("X-Domain"))
+	require.Len(t, req.Header.Get("X-Request-ID"), 32)
+	// 带 access_token 时双发。
+	req2 := httptest.NewRequest(http.MethodPost, "https://copilot.tencent.com/v2/plugin/auth/token/refresh", nil)
+	applyWorkbuddyRefreshHeaders(req2, WorkbuddyCredentials{RefreshToken: "rt-2", AccessToken: "at-2", UID: "u-5"}, account, "cn")
+	require.Equal(t, "Bearer at-2", req2.Header.Get("Authorization"))
+	require.Equal(t, "rt-2", req2.Header.Get("X-Refresh-Token"))
+}
+
+// TestWorkbuddyBillingHeaders 断言 billing 域头族（真机 2026-10-20 双版本抓包 +
+// workbuddy2api BillingHeaders 对齐）：UA 为 axios 默认串、带 AT/UID、
+// 企业头只发有值的、X-Domain 恒发裸主机名、绝不携带 X-Refresh-Token。
+func TestWorkbuddyBillingHeaders(t *testing.T) {
+	t.Parallel()
+	account := &Account{ID: 5, Platform: PlatformWorkbuddy}
+	creds := WorkbuddyCredentials{
+		AccessToken:  "at-5",
+		RefreshToken: "rt-5",
+		UID:          "u-5",
+		EnterpriseID: "ent-5",
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://www.codebuddy.cn/v2/billing/meter/get-user-resource", nil)
+	applyWorkbuddyBillingHeaders(req, creds, account, "cn")
+
+	require.Equal(t, "axios/1.16.1", req.Header.Get("User-Agent"), "billing 层真机 UA")
+	require.Equal(t, "Bearer at-5", req.Header.Get("Authorization"))
+	require.Equal(t, "u-5", req.Header.Get("X-User-Id"))
+	require.Equal(t, "ent-5", req.Header.Get("X-Enterprise-Id"))
+	require.Equal(t, "ent-5", req.Header.Get("X-Tenant-Id"))
+	require.Equal(t, "www.workbuddy.cn", req.Header.Get("X-Domain"))
+	require.Empty(t, req.Header.Get("X-Refresh-Token"), "billing 域绝不携带 refresh token")
+	require.Empty(t, req.Header.Get("Origin"), "真机 billing 层不发 Origin")
+	require.Empty(t, req.Header.Get("Referer"), "真机 billing 层不发 Referer")
+	require.Empty(t, req.Header.Get("X-Requested-With"), "billing 真机不发 XRW")
+
+	// 个人号（无企业）：不发 X-Enterprise-Id / X-Tenant-Id，也不发 CLI 哨兵。
+	req2 := httptest.NewRequest(http.MethodGet, "https://www.codebuddy.cn/v2/billing/sign_in/query", nil)
+	applyWorkbuddyBillingHeaders(req2, WorkbuddyCredentials{AccessToken: "at-5", UID: "u-5"}, account, "cn")
+	require.Empty(t, req2.Header.Get("X-Enterprise-Id"))
+	require.Empty(t, req2.Header.Get("X-Tenant-Id"))
+	require.Empty(t, req2.Header.Get("X-No-Enterprise-Id"), "桌面端形态：不发 CLI 哨兵")
+	require.Equal(t, "www.workbuddy.cn", req2.Header.Get("X-Domain"))
 }
 
 func TestWorkbuddyNewMessageIDShape(t *testing.T) {

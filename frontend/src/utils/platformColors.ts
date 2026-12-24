@@ -19,6 +19,8 @@ export type Platform =
   | 'workbuddy'
   | 'qoder'
   | 'trae'
+  | 'joycode'
+  | 'deveco'
   | 'composite'
 
 // ── Badge (bg + text + border, for inline badges with border) ───────
@@ -36,6 +38,8 @@ const BADGE: Record<Platform, string> = {
   workbuddy: 'bg-brandviolet-500/10 text-brandviolet-600 border-brandviolet-500/30 dark:text-brandviolet-400',
   qoder: 'bg-brandpurple-500/10 text-brandpurple-600 border-brandpurple-500/30 dark:text-brandpurple-400',
   trae: 'bg-brandsky-500/10 text-brandsky-600 border-brandsky-500/30 dark:text-brandsky-400',
+  joycode: 'bg-red-500/10 text-red-600 border-red-500/30 dark:text-red-400',
+  deveco: 'bg-brandsky-500/10 text-brandsky-600 border-brandsky-500/30 dark:text-brandsky-400',
   composite: 'bg-brandcyan-500/10 text-brandcyan-700 border-brandcyan-500/30 dark:text-brandcyan-300',
 }
 const BADGE_DEFAULT = 'bg-slate-500/10 text-slate-600 border-slate-500/30 dark:text-slate-400'
@@ -55,6 +59,8 @@ const BADGE_LIGHT: Record<Platform, string> = {
   workbuddy: 'bg-brandviolet-500/10 text-brandviolet-600 dark:bg-brandviolet-500/10 dark:text-brandviolet-300',
   qoder: 'bg-brandpurple-500/10 text-brandpurple-600 dark:bg-brandpurple-500/10 dark:text-brandpurple-300',
   trae: 'bg-brandsky-500/10 text-brandsky-600 dark:bg-brandsky-500/10 dark:text-brandsky-300',
+  joycode: 'bg-red-500/10 text-red-600 dark:bg-red-500/10 dark:text-red-300',
+  deveco: 'bg-brandsky-500/10 text-brandsky-600 dark:bg-brandsky-500/10 dark:text-brandsky-300',
   composite: 'bg-brandcyan-500/10 text-brandcyan-700 dark:bg-brandcyan-500/10 dark:text-brandcyan-300',
 }
 
@@ -73,6 +79,8 @@ const BORDER: Record<Platform, string> = {
   workbuddy: 'border-brandviolet-500/20 dark:border-brandviolet-500/20',
   qoder: 'border-brandpurple-500/20 dark:border-brandpurple-500/20',
   trae: 'border-brandsky-500/20 dark:border-brandsky-500/20',
+  joycode: 'border-red-500/20 dark:border-red-500/20',
+  deveco: 'border-brandsky-500/20 dark:border-brandsky-500/20',
   composite: 'border-brandcyan-500/20 dark:border-brandcyan-500/20',
 }
 const BORDER_DEFAULT = 'border-gray-200 dark:border-dark-700'
@@ -92,6 +100,8 @@ const BORDER_STRONG: Record<Platform, string> = {
   workbuddy: 'border-brandviolet-500/35 dark:border-brandviolet-500/30',
   qoder: 'border-brandpurple-500/35 dark:border-brandpurple-500/30',
   trae: 'border-brandsky-500/35 dark:border-brandsky-500/30',
+  joycode: 'border-red-500/35 dark:border-red-500/30',
+  deveco: 'border-brandsky-500/35 dark:border-brandsky-500/30',
   composite: 'border-brandcyan-500/35 dark:border-brandcyan-500/30',
 }
 const BORDER_STRONG_DEFAULT = 'border-gray-300 dark:border-dark-600'
@@ -112,6 +122,8 @@ const ACCENT: Record<Platform, string> = {
   workbuddy: '#8b5cf6', // violet-500
   qoder: '#7c3aed', // Qoder brand purple (#7C3AED)
   trae: '#0284c7', // Trae brand blue-cyan (sky-600; cyan/teal/blue are taken by composite/deepseek/gemini)
+  joycode: '#dc2626', // JoyCode brand red (red-600; sky is taken by trae)
+  deveco: '#0284c7', // DevEco brand blue (sky-600; aligns with PlatformIcon)
   composite: '#06b6d4', // cyan-500
 }
 const ACCENT_DEFAULT = '#14b8a6' // primary-500 (teal)
@@ -131,6 +143,8 @@ const ACCENT_BAR: Record<Platform, string> = {
   workbuddy: 'bg-gradient-to-r from-brandviolet-400 to-brandviolet-500',
   qoder: 'bg-gradient-to-r from-brandpurple-400 to-brandpurple-500',
   trae: 'bg-gradient-to-r from-brandsky-400 to-brandsky-500',
+  joycode: 'bg-gradient-to-r from-red-400 to-red-500',
+  deveco: 'bg-gradient-to-r from-brandsky-400 to-brandsky-500',
   composite: 'bg-gradient-to-r from-slate-500 to-brandcyan-500',
 }
 const ACCENT_BAR_DEFAULT = 'bg-gradient-to-r from-primary-400 to-primary-500'
@@ -150,6 +164,8 @@ const TEXT: Record<Platform, string> = {
   workbuddy: 'text-brandviolet-600 dark:text-brandviolet-400',
   qoder: 'text-brandpurple-600 dark:text-brandpurple-400',
   trae: 'text-brandsky-600 dark:text-brandsky-400',
+  joycode: 'text-red-600 dark:text-red-400',
+  deveco: 'text-brandsky-600 dark:text-brandsky-400',
   composite: 'text-brandcyan-700 dark:text-brandcyan-300',
 }
 const TEXT_DEFAULT = 'text-primary-600 dark:text-primary-400'
@@ -169,6 +185,8 @@ const ICON: Record<Platform, string> = {
   workbuddy: 'text-brandviolet-500 dark:text-brandviolet-400',
   qoder: 'text-brandpurple-500 dark:text-brandpurple-400',
   trae: 'text-brandsky-500 dark:text-brandsky-400',
+  joycode: 'text-red-500 dark:text-red-400',
+  deveco: 'text-brandsky-500 dark:text-brandsky-400',
   composite: 'text-brandcyan-600 dark:text-brandcyan-300',
 }
 const ICON_DEFAULT = 'text-primary-500 dark:text-primary-400'
@@ -188,6 +206,8 @@ const BUTTON: Record<Platform, string> = {
   workbuddy: 'bg-brandviolet-500 text-white hover:bg-brandviolet-600 active:bg-brandviolet-700 dark:bg-brandviolet-500/80 dark:hover:bg-brandviolet-500',
   qoder: 'bg-brandpurple-500 text-white hover:bg-brandpurple-600 active:bg-brandpurple-700 dark:bg-brandpurple-500/80 dark:hover:bg-brandpurple-500',
   trae: 'bg-brandsky-600 text-white hover:bg-brandsky-700 active:bg-brandsky-800 dark:bg-brandsky-600/80 dark:hover:bg-brandsky-600',
+  joycode: 'bg-red-600 text-white hover:bg-red-700 active:bg-red-800 dark:bg-red-600/80 dark:hover:bg-red-600',
+  deveco: 'bg-brandsky-600 text-white hover:bg-brandsky-700 active:bg-brandsky-800 dark:bg-brandsky-600/80 dark:hover:bg-brandsky-600',
   composite: 'bg-brandcyan-700 text-white hover:bg-brandcyan-800 active:bg-brandcyan-900 dark:bg-brandcyan-600 dark:hover:bg-brandcyan-500',
 }
 const BUTTON_DEFAULT = 'bg-primary-500 text-white hover:bg-primary-600 dark:bg-primary-600 dark:hover:bg-primary-500'
@@ -207,6 +227,8 @@ const DISCOUNT: Record<Platform, string> = {
   workbuddy: 'bg-brandviolet-100 text-brandviolet-700 dark:bg-brandviolet-900/40 dark:text-brandviolet-300',
   qoder: 'bg-brandpurple-100 text-brandpurple-700 dark:bg-brandpurple-900/40 dark:text-brandpurple-300',
   trae: 'bg-brandsky-100 text-brandsky-800 dark:bg-brandsky-900/40 dark:text-brandsky-300',
+  joycode: 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300',
+  deveco: 'bg-brandsky-100 text-brandsky-800 dark:bg-brandsky-900/40 dark:text-brandsky-300',
   composite: 'bg-brandcyan-100 text-brandcyan-800 dark:bg-brandcyan-900/40 dark:text-brandcyan-300',
 }
 const DISCOUNT_DEFAULT = 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300'
@@ -226,6 +248,8 @@ const GRADIENT: Record<Platform, string> = {
   workbuddy: 'from-brandviolet-500 to-brandviolet-600',
   qoder: 'from-brandpurple-500 to-brandpurple-600',
   trae: 'from-brandsky-500 to-brandsky-600',
+  joycode: 'from-red-500 to-red-600',
+  deveco: 'from-brandsky-500 to-brandsky-600',
   composite: 'from-slate-600 to-brandcyan-600',
 }
 const GRADIENT_DEFAULT = 'from-primary-500 to-primary-600'
@@ -245,6 +269,8 @@ const GRADIENT_TEXT: Record<Platform, string> = {
   workbuddy: 'text-brandviolet-100',
   qoder: 'text-brandpurple-100',
   trae: 'text-brandsky-100',
+  joycode: 'text-red-100',
+  deveco: 'text-brandsky-100',
   composite: 'text-brandcyan-100',
 }
 const GRADIENT_TEXT_DEFAULT = 'text-primary-100'
@@ -263,6 +289,8 @@ const GRADIENT_SUBTEXT: Record<Platform, string> = {
   workbuddy: 'text-brandviolet-200',
   qoder: 'text-brandpurple-200',
   trae: 'text-brandsky-200',
+  joycode: 'text-red-200',
+  deveco: 'text-brandsky-200',
   composite: 'text-brandcyan-200',
 }
 const GRADIENT_SUBTEXT_DEFAULT = 'text-primary-200'
@@ -284,6 +312,8 @@ function isPlatform(p: string): p is Platform {
     p === 'workbuddy' ||
     p === 'qoder' ||
     p === 'trae' ||
+    p === 'joycode' ||
+    p === 'deveco' ||
     p === 'composite'
   )
 }
@@ -355,6 +385,8 @@ export function platformLabel(p: string): string {
     case 'workbuddy': return 'WorkBuddy'
     case 'qoder': return 'Qoder'
     case 'trae': return 'Trae'
+    case 'joycode': return 'JoyCode'
+    case 'deveco': return 'DevEco Code'
     case 'composite': return 'Composite'
     default: return p || 'API'
   }

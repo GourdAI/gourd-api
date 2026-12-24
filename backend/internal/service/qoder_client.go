@@ -99,18 +99,90 @@ func qoderHealIdentity(ctx context.Context, repo AccountRepository, account *Acc
 	return account.GetQoderCredentials()
 }
 
+// qoderResourceLimitRetrySignal 表示本次上游尝试撞到 10605 RESOURCE_LIMIT，且
+// 可以在本请求内等待后重发。它由单次尝试函数返回，由外层重试循环消费。
+type qoderResourceLimitRetrySignal struct {
+	env  *errQoderUpstreamEnvelope
+	wait time.Duration
+}
+
+// qoderInBandRetrySleep 可注入的等待函数（单测用它避免真的睡 5~60s）。
+var qoderInBandRetrySleep = qoderSleepWithContext
+
+func qoderSleepWithContext(ctx context.Context, d time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d <= 0 {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// qoderEnvelopeIsResourceLimit 报告信封错误是否为 10605 的模型级资源限流形态。
+func qoderEnvelopeIsResourceLimit(env *errQoderUpstreamEnvelope) bool {
+	if env == nil {
+		return false
+	}
+	_, class := resolveQoderBusinessErrorCode(env.Code, env.Message)
+	return class == qoderErrorClassQueued && qoderQueuedIsModelResourceLimit(env.Message)
+}
+
+// finalizeQoderResourceLimitRetry 等待预算耗尽（或客户端在等待中离开）后的收尾：
+// 落 (账号,模型) 5min 冷却，并给出 Stop 型 429 + Retry-After，避免再换号空转。
+func (s *OpenAIGatewayService) finalizeQoderResourceLimitRetry(ctx context.Context, c *gin.Context, account *Account, env *errQoderUpstreamEnvelope) error {
+	healCtx, releaseHealCtx := detachUpstreamContext(ctx)
+	s.markQoderAccountFromBusinessError(healCtx, c, account, env.Code, env.Message, env.RetryAfterSeconds)
+	releaseHealCtx()
+	if foErr := newQoderStreamFailoverError(env, time.Now()); foErr != nil {
+		return &qoderStreamFailoverError{fo: *foErr, env: env}
+	}
+	return env
+}
+
 // sendQoderUpstreamRequest 构建并发送 Qoder chat 上游请求。
 //
 // 流程：
-//  1. 取凭据；access_token 为空且持 PAT/刷新令牌 → 先 jobToken 交换并写回凭据；
-//  2. BuildQoderBody 构造请求体（模板 + 消息转换 + 强制 stream）；
-//  3. 目标 URL = 端点解析（realm/base_url）+ chat SSE 路径（经 validateUpstreamBaseURL 校验）；
-//  4. 分离上游 context + OpenAI HTTP profile + COSY 全套签名头；
-//  5. >=400：读 body（1MB 上限）后回卷原样返回（Qoder 无刷新重试路径）；
-//  6. <400：clientStream=true 包装规范化 SSE 流；false 读取全流聚合为 CC JSON 假 resp。
+//  1. 外层最多 2 次尝试（首次 + 1 次同号等待重试），仅针对 10605 RESOURCE_LIMIT；
+//  2. 单次尝试：取凭据 → jobToken 交换 → BuildQoderBody → COSY 签名 → 发送 →
+//     非 200 回卷 / 200 后按流式或非流式消费；
+//  3. 命中 RESOURCE_LIMIT 时先不写模型冷却（否则重试请求会被调度闸门挡下），
+//     等待上游 retryAfterSeconds（夹逼到 [5s,60s]）后同号重发；
+//  4. 重试仍失败才落 5min 模型冷却并返回 Stop 型 429。
 func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, ccBody []byte, clientStream bool) (*http.Response, error) {
+	for attempt := 0; attempt <= qoderResourceLimitInBandRetryMax; attempt++ {
+		resp, err, retry := s.sendQoderUpstreamRequestOnce(ctx, c, account, ccBody, clientStream)
+		if retry == nil {
+			return resp, err
+		}
+		if attempt < qoderResourceLimitInBandRetryMax {
+			logger.L().Warn("qoder resource limit in-band retry",
+				zap.Int64("account_id", account.ID),
+				zap.String("model", qoderQueuedModelKey(retry.env.Message)),
+				zap.Duration("wait", retry.wait),
+				zap.Int("attempt", attempt+1),
+				zap.Int("max_attempts", qoderResourceLimitInBandRetryMax+1),
+			)
+			if qoderInBandRetrySleep(ctx, retry.wait) {
+				continue
+			}
+		}
+		// 预算耗尽，或客户端在等待期间断开：统一收尾（冷却 + Stop 429）。
+		return nil, s.finalizeQoderResourceLimitRetry(ctx, c, account, retry.env)
+	}
+	return nil, errors.New("qoder upstream request: unreachable retry loop state")
+}
+
+// sendQoderUpstreamRequestOnce 执行单次上游尝试。除 RESOURCE_LIMIT（以 retry
+// 信号交回外层循环处置）外，其余错误在本次尝试内按原口径落状态并构造 failover。
+func (s *OpenAIGatewayService) sendQoderUpstreamRequestOnce(ctx context.Context, c *gin.Context, account *Account, ccBody []byte, clientStream bool) (*http.Response, error, *qoderResourceLimitRetrySignal) {
 	if account == nil || !account.IsQoderPlatform() {
-		return nil, fmt.Errorf("qoder upstream request requires a qoder account")
+		return nil, fmt.Errorf("qoder upstream request requires a qoder account"), nil
 	}
 	creds := account.GetQoderCredentials()
 	// 1) 预交换：PAT/刷新令牌先换 securityOauthToken（失败且有 dt-/旧 token 则宽容放行）。
@@ -120,7 +192,7 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 				zap.Int64("account_id", account.ID), zap.Error(err))
 			creds = account.GetQoderCredentials()
 			if strings.TrimSpace(creds.AccessToken) == "" {
-				return nil, fmt.Errorf("qoder account %d has no usable access token: %w", account.ID, err)
+				return nil, fmt.Errorf("qoder account %d has no usable access token: %w", account.ID, err), nil
 			}
 		} else {
 			creds = account.GetQoderCredentials()
@@ -130,7 +202,7 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 	creds = qoderHealIdentity(ctx, s.accountRepo, account, creds, s.qoderUserinfoFetch)
 	securityToken := strings.TrimSpace(creds.AccessToken)
 	if securityToken == "" {
-		return nil, fmt.Errorf("qoder account %d has no access token (dt- device token or exchanged securityOauthToken required)", account.ID)
+		return nil, fmt.Errorf("qoder account %d has no access token (dt- device token or exchanged securityOauthToken required)", account.ID), nil
 	}
 
 	// 2) 请求体构造（模板 + 消息转换 + 签名所需的 requestId/modelKey 元数据）。
@@ -138,7 +210,7 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 	userType := qoderResolveUserType(creds)
 	prepared, meta, err := BuildQoderBody(ccBody, modelKey, userType)
 	if err != nil {
-		return nil, err
+		return nil, err, nil
 	}
 	// 2.5) 思考强度真实下发：把客户端档位收敛到该模型已取证的档位集合后写进
 	// parameters（与 max_tokens 平级）。必须在 COSY 编码/签名**之前**做——签名
@@ -150,7 +222,7 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 	if forwarded := qoderForwardedEffort(modelKey, ccBody); forwarded != "" {
 		withEffort, effErr := applyQoderReasoningEffortToJSON(prepared, forwarded)
 		if effErr != nil {
-			return nil, fmt.Errorf("qoder payload: inject reasoning effort: %w", effErr)
+			return nil, fmt.Errorf("qoder payload: inject reasoning effort: %w", effErr), nil
 		}
 		prepared = withEffort
 	}
@@ -161,7 +233,7 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 	endpoints := resolveQoderEndpoints(account.GetQoderRealm(), account.GetQoderBaseURL())
 	validatedBase, err := s.validateUpstreamBaseURL(endpoints.AlgoBase)
 	if err != nil {
-		return nil, fmt.Errorf("invalid qoder base_url: %w", err)
+		return nil, fmt.Errorf("invalid qoder base_url: %w", err), nil
 	}
 	targetURL := strings.TrimRight(validatedBase, "/") + qoderChatPath + qoderChatQuery
 
@@ -188,16 +260,16 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 	// stream:true 也不行）；非流式客户端由下方「读全流聚合为 CC JSON」路径满足。
 	upstreamReq, err := buildRequest("text/event-stream")
 	if err != nil {
-		return nil, err
+		return nil, err, nil
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false), nil
 	}
 	// 5) >=400 错误路径：读 body 后回卷，原样返回交由上层 failover/透传。
 	if resp.StatusCode >= 400 {
 		workbuddyReadAndRewindBody(resp)
-		return resp, nil
+		return resp, nil, nil
 	}
 	// 6) 成功路径。sentModel 为实际出站 key，用于把响应 model 从上游占位值
 	// "auto" 回写为客户端可识别的真实模型。
@@ -207,8 +279,20 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 	// 仍显示「正常」、调度器持续选用。此处两条消费路径均接入分级落状态
 	// （流式经 reader 回调；非流式在聚合失败/成功帧内检查）。
 	if clientStream {
+		// suppressCooldown 仅在「首帧预读窗口」内为真：这段窗口里的 RESOURCE_LIMIT
+		// 会被外层重发，冷却必须延后到预算耗尽时再写；窗口关闭后（正文已下发、
+		// 带内错误无法重发）出现的 RESOURCE_LIMIT 仍按原口径立即写冷却。
+		suppressCooldown := false
 		reader := newQoderSSEReaderWithErrorHook(resp.Body, modelKey,
 			func(code, message string, retryAfterSeconds *int) {
+				// RESOURCE_LIMIT 的冷却由外层重试循环在预算耗尽时才写：首帧就写会让
+				// 「等待后重试成功」的请求留下一条 5min 的陈旧模型冷却（健康模型被
+				// 误伤一轮）。此处只跳过带内写，最终仍由 finalize 补记。
+				if suppressCooldown {
+					if _, class := resolveQoderBusinessErrorCode(code, message); class == qoderErrorClassQueued && qoderQueuedIsModelResourceLimit(message) {
+						return
+					}
+				}
 				// 回调运行于下游读流 goroutine（脱离入站 ctx 取消链），落状态
 				// 使用分离 context，避免客户端提前断开时丢标记。
 				healCtx, releaseHealCtx := detachUpstreamContext(ctx)
@@ -220,16 +304,28 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 		// 不预读的必然结果：错误帧一经写出就把 clientOutputStarted 置真，上层换号
 		// 分支就此锁死，本次只能透上游原文，只有下一个请求才被 SetTempUnschedulable
 		// 绕开（表现为「有时报错、有时正常」）。
+		suppressCooldown = true
 		if probeErr := reader.qoderProbeFirstFrame(); probeErr != nil {
+			// 10605 RESOURCE_LIMIT 是模型资源池空（与账号无关）：先不落 5min 冷却、
+			// 不构造 failover，把等待秒数交给外层循环在同一账号上等一周期后重发。
+			// 此刻若写冷却，重试请求会被调度层 model_rate_limited 闸门挡下。
+			if qoderEnvelopeIsResourceLimit(reader.bizErr) {
+				_ = resp.Body.Close()
+				return nil, nil, &qoderResourceLimitRetrySignal{
+					env:  reader.bizErr,
+					wait: qoderResourceLimitWait(reader.bizErr.RetryAfterSeconds, reader.bizErr.Message),
+				}
+			}
 			if foErr := newQoderStreamFailoverError(probeErr, time.Now()); foErr != nil {
 				_ = resp.Body.Close()
 				// 与非流式聚合同一个 wrapper：两条路径的 Error() 文本均保留 code 与上游
 				// 原文（裸 UpstreamFailoverError 只会给出「upstream error: 429 (failover)」，
 				// 同一错误在流式/非流式下留下两种日志会干扰排障），同时两种 errors.As
 				// 判据（failover / 信封）都成立。
-				return nil, &qoderStreamFailoverError{fo: *foErr, env: reader.bizErr}
+				return nil, &qoderStreamFailoverError{fo: *foErr, env: reader.bizErr}, nil
 			}
 		}
+		suppressCooldown = false
 		// 【先正文后错】预读只能短路「首帧即错」；已产出正文后出错不能换号（会重放
 		// 输出），但归一化器恒补 [DONE] 使上层把本次当成功——因此在流读完（错误帧
 		// 确实已交付）时补记一次失败。
@@ -242,13 +338,13 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 		}))
 		resp.Header = resp.Header.Clone()
 		resp.Header.Set("Content-Type", "text/event-stream")
-		return resp, nil
+		return resp, nil, nil
 	}
 	// 非流式：读取全流（有界）聚合为单个 CC JSON 响应，构造假 resp 返回。
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, workbuddyAggregateReadLimit))
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return nil, fmt.Errorf("read qoder upstream stream: %w", readErr)
+		return nil, fmt.Errorf("read qoder upstream stream: %w", readErr), nil
 	}
 	aggregated, usage, aggErr := aggregateQoderSSE(bytes.NewReader(raw), modelKey)
 	if aggErr != nil {
@@ -256,6 +352,13 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 		// 再交由上层错误处理链（对齐 workbuddy 聚合路径语义）。
 		var env *errQoderUpstreamEnvelope
 		if errors.As(aggErr, &env) {
+			// RESOURCE_LIMIT 交给外层等待重试：此处不落冷却（否则重试被闸门挡下）。
+			if qoderEnvelopeIsResourceLimit(env) {
+				return nil, nil, &qoderResourceLimitRetrySignal{
+					env:  env,
+					wait: qoderResourceLimitWait(env.RetryAfterSeconds, env.Message),
+				}
+			}
 			healCtx, releaseHealCtx := detachUpstreamContext(ctx)
 			s.markQoderAccountFromBusinessError(healCtx, c, account, env.Code, env.Message, env.RetryAfterSeconds)
 			releaseHealCtx()
@@ -265,10 +368,10 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 				// 外层包一个双判据错误：handler 靠 errors.As 取 UpstreamFailoverError 换号，
 				// 而既有调用方/测试靠 isQoderUpstreamEnvelopeError 区分「上游业务错」与
 				// 「本地读错」，只返裸 failover 错误会让那条判据失效。
-				return nil, &qoderStreamFailoverError{fo: *foErr, env: env}
+				return nil, &qoderStreamFailoverError{fo: *foErr, env: env}, nil
 			}
 		}
-		return nil, aggErr
+		return nil, aggErr, nil
 	}
 	_ = usage
 	resp.Body = io.NopCloser(bytes.NewReader(aggregated))
@@ -277,7 +380,7 @@ func (s *OpenAIGatewayService) sendQoderUpstreamRequest(ctx context.Context, c *
 	resp.StatusCode = http.StatusOK
 	resp.Status = "200 OK"
 	resp.ContentLength = int64(len(aggregated))
-	return resp, nil
+	return resp, nil, nil
 }
 
 // qoderResolveUpstreamModelKey 从 CC body 提取 model 并映射为 Qoder 模型 key。

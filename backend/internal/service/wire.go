@@ -449,6 +449,27 @@ func ProvideTraeCheckinService(
 	return svc
 }
 
+// ProvideDoubaoCreditsService 构造豆包工作积分查询 / 每日签到服务。
+func ProvideDoubaoCreditsService(
+	accountRepo AccountRepository,
+	proxyRepo ProxyRepository,
+	httpUpstream HTTPUpstream,
+	cfg *config.Config,
+) *DoubaoCreditsService {
+	return NewDoubaoCreditsService(accountRepo, proxyRepo, httpUpstream, cfg)
+}
+
+// ProvideDoubaoCheckinService 构造并启动豆包工作每日签到任务。
+func ProvideDoubaoCheckinService(
+	creditsService *DoubaoCreditsService,
+	accountRepo AccountRepository,
+	cfg *config.Config,
+) *DoubaoCheckinService {
+	svc := NewDoubaoCheckinService(creditsService, accountRepo, cfg)
+	svc.Start()
+	return svc
+}
+
 // ProvideWorkBuddyTasksService 构造并启动 WorkBuddy「任务三件套」周期任务
 // （对话活跃上报 + 连登奖励链、猫猫旅行）。
 // 触发小时取自 gateway.workbuddy.activity_hours / travel_hours（默认 [10] / [9,21]）；
@@ -1004,6 +1025,9 @@ var ProviderSet = wire.NewSet(
 	NewTraeLoginService,
 	ProvideTraeCreditsService,
 	ProvideTraeCheckinService,
+	NewDoubaoQRLoginService,
+	ProvideDoubaoCreditsService,
+	ProvideDoubaoCheckinService,
 	NewGeminiOAuthService,
 	NewGeminiQuotaService,
 	NewCompositeTokenCacheInvalidator,

@@ -32,6 +32,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 )
 
+// traeTokenKeepaliveInterval 定期强制保活周期：后台刷新器据此对「距上次换票超过该
+// 时长」的 Trae 账号强制再换一次票（见 NeedsRefresh）。
+//
+// 取 14 天的依据：用户实测 Trae 账号约 1 个月不活动就会因上游 refresh 作废被迫重登；
+// 14 天保证任一账号在最坏情况下也会经历至少一次保活换票，同时相对 access_token
+// 寿命（3~14 天）不会显著增加额外换票次数。
+const traeTokenKeepaliveInterval = 14 * 24 * time.Hour
+
 // traeTokenRefresherBackend 是 Trae 平台的后台刷新策略实现。
 //
 // 传输层走 HTTPUpstream（而不是直接 http.Client）：与聊天主链路同一条出站通道，
@@ -86,13 +94,26 @@ func (r *traeTokenRefresherBackend) CanRefresh(account *Account) bool {
 // 语义优先级：
 //  1. access_token 为空 → 必须刷新（没有可用票据）；
 //  2. refresh_token 为空 → 不可刷新（CanRefresh 已挡，此处防御）；
-//  3. expires_at 缺失（JWT 也解不出 exp）→ **不主动刷新**，避免把有效 token 白换一次
+//  3. 距上次换票 >= traeTokenKeepaliveInterval → 强制刷新（定期保活，见下文）；
+//  4. expires_at 缺失（JWT 也解不出 exp）→ **不主动刷新**，避免把有效 token 白换一次
 //     （每次换票都会轮换 refresh_token，无谓换票会放大轮换失败的风险面）；
-//  4. 剩余寿命 < 有效窗口 → 刷新。
+//  5. 剩余寿命 < 有效窗口 → 刷新。
 //
 // 有效窗口 = max(refreshWindow, traeTokenRefreshSkew)：traeTokenRefreshSkew 是请求路径
 // 正在用的 24h 提前量（上游 access token 寿命 3~14 天），直接复用同一个常量而不是另建
 // 一套，避免出现「后台换票早、请求路径晚」的裂缝。
+//
+// 【定期强制保活（2026-12-14 Trae「每月重登」事件）】在常规窗口之外追加一条兜底：
+// 距上次换票（credentials.last_token_refresh_at）超过 traeTokenKeepaliveInterval 时，
+// 无论 expires_at 是否临近都强制再换一次票。
+// 动机：后台服务对「未到刷新窗口」的账号是静默跳过的，长期停用/未调度的 Trae 账号
+// 因此可能数月不换票，上游旧 refresh_token 静默作废后只能重新登录（用户实测约 1 个月
+// 就得重登一次）。定期强制换票让所有 active 账号（含 schedulable=false 的）持续保持
+// 凭据新鲜。注意保活判据只在**后台路径**（本文件）生效：请求路径的判据
+// traeTokenNeedsRefresh 不读该水位，不会因保活周期未到而多换票。
+// 水位本身由**全部**成功换票路径推平（本文件的 Refresh，以及三条链路共用的
+// traeTokenRefresher.refresh，见 trae_token.go）——任何一次成功换票都代表凭据已新鲜，
+// 若只记后台换票，请求路径频繁换票的账号会被后台误判为保活到期而再做一次无谓轮换。
 func (r *traeTokenRefresherBackend) NeedsRefresh(account *Account, refreshWindow time.Duration) bool {
 	if account == nil {
 		return false
@@ -104,6 +125,9 @@ func (r *traeTokenRefresherBackend) NeedsRefresh(account *Account, refreshWindow
 	if strings.TrimSpace(creds.AccessToken) == "" {
 		return true
 	}
+	if traeTokenKeepaliveDue(account) {
+		return true
+	}
 	if creds.ExpiresAt <= 0 {
 		return false
 	}
@@ -112,6 +136,41 @@ func (r *traeTokenRefresherBackend) NeedsRefresh(account *Account, refreshWindow
 		effective = refreshWindow
 	}
 	return time.Until(time.Unix(creds.ExpiresAt, 0)) < effective
+}
+
+// traeTokenKeepaliveDue 报告该账号是否触发「定期强制保活」换票。
+//
+// 判据：距上次换票（credentials.last_token_refresh_at）>= traeTokenKeepaliveInterval。
+// 水位缺失（老账号、手工导入账号、本字段上线前换过票的账号）时**不**立即触发：
+// 首检直接放行，等它下一次因常规窗口换票时写入水位，之后才进入保活节奏 ——
+// 避免上线瞬间把所有存量 Trae 账号同时推向上游换票接口。
+// 水位异常（时钟回拨导致未来时间戳）按 0 处理，等价于「已到期」，由常规窗口兜底。
+func traeTokenKeepaliveDue(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	raw, ok := account.Credentials["last_token_refresh_at"]
+	if !ok {
+		return false
+	}
+	var ts int64
+	switch v := raw.(type) {
+	case int64:
+		ts = v
+	case int:
+		ts = int64(v)
+	case float64:
+		ts = int64(v)
+	default:
+		return false
+	}
+	if ts <= 0 {
+		return false
+	}
+	if ts > time.Now().Unix() {
+		ts = 0 // 时钟异常：视为已到期，走常规窗口逻辑
+	}
+	return time.Since(time.Unix(ts, 0)) >= traeTokenKeepaliveInterval
 }
 
 // Refresh 执行一次换票，返回**完整**的新 credentials map（保留所有旧字段）。
@@ -219,6 +278,12 @@ func (r *traeTokenRefresherBackend) Refresh(ctx context.Context, account *Accoun
 			next["uid"] = uid
 		}
 	}
+	// 【保活水位（2026-12-14 Trae「每月重登」事件）】换票成功后把 keepalive 水位推到现在。
+	// 用途：NeedsRefresh 据此识别「距上次换票已超过强制保活期」的账号并强制再换一次，
+	// 避免长期停用/未调度的账号因 refresh_token 在上游静默作废而只能重新登录。
+	// 该键由本仓库私有（上游 exchange 接口不会回传），随整包 credentials 落库/读出；
+	// 请求路径等共用链路（trae_token.go 的 refresh）写入同名键、同语义。
+	next["last_token_refresh_at"] = time.Now().Unix()
 	logger.LegacyPrintf("service.token_refresh", "[Trae] token refreshed for account %d", account.ID)
 	return next, nil
 }

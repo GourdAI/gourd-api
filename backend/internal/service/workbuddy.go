@@ -184,6 +184,11 @@ type WorkbuddyCredentials struct {
 	BaseURL      string
 	Nickname     string
 	ExpiresAt    int64
+	// RefreshExpiresAt refresh_token 自身的到期时刻（epoch 秒，0=未知）。
+	// 上游 refresh 响应 refreshExpiresIn 落库而来（applyWorkbuddyRefreshEnvelope）。
+	// 用途：距到期不足 workbuddyRefreshRotationWindow 时强制轮换，避免 refresh_token
+	// 被上游静默撤销（2026-12-21 批量 401 事件，见 workbuddy_client.go 常量注释）。
+	RefreshExpiresAt int64
 	// BillingBaseURL billing 域（积分/签到）自定义覆盖；空 = 按 realm 官方默认值。
 	BillingBaseURL string
 	// UsageIdentity 账号级开关：为真时才向 chat 出站注入 X-IDE-Name/-Type/-Version 与
@@ -238,6 +243,11 @@ func (a *Account) GetWorkbuddyCredentials() WorkbuddyCredentials {
 	if raw := read("expires_at", "expiresAt"); raw != "" {
 		if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
 			creds.ExpiresAt = v
+		}
+	}
+	if raw := read("refresh_expires_at", "refreshExpiresAt"); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			creds.RefreshExpiresAt = v
 		}
 	}
 	// 【JWT 兜底】凭据没有可用的 expires_at 时，从 access_token 自身的 exp 声明补齐。
@@ -329,6 +339,7 @@ func hasWorkbuddyCredentialKeys(credentials map[string]any) bool {
 		"access_token", "accessToken",
 		"refresh_token", "refreshToken",
 		"expires_at", "expiresAt",
+		"refresh_expires_at", "refreshExpiresAt",
 		"device_token", "deviceToken",
 		"enterprise_id", "enterpriseId",
 		"realm", "domain", "uid", "nickname",
@@ -368,6 +379,7 @@ func NormalizeWorkbuddyCredentials(credentials map[string]any) error {
 		{"accessToken", "access_token"},
 		{"refreshToken", "refresh_token"},
 		{"expiresAt", "expires_at"},
+		{"refreshExpiresAt", "refresh_expires_at"},
 		{"deviceToken", "device_token"},
 		{"enterpriseId", "enterprise_id"},
 		{"billingBaseUrl", "billing_base_url"},

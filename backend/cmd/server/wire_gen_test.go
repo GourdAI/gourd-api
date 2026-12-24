@@ -60,6 +60,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // workBuddyTasks
 		nil, // qoderCheckin
 		nil, // traeCheckin
+		nil, // doubaoCheckin
 		codexVersionSyncSvc,
 		proxyExpirySvc,
 		subscriptionExpirySvc,

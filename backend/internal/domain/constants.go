@@ -41,7 +41,21 @@ const (
 	// PlatformTrae 是 Trae 平台（CN trae-api-cn.mchost.guru / 国际 a0ai-api-sg.byteintlapi.com），
 	// 上游为自研 Cloud-IDE-JWT 协议（聊天路径 /api/agent/v3/llm_utils_chat），
 	// 账号凭据为 IDE 会话令牌 + OAuth refreshToken，积分与签到走 api.trae.cn UG 域。
-	PlatformTrae      = "trae"
+	PlatformTrae = "trae"
+	// PlatformJoycode 是 JoyCode 平台（京东 AI 编程助手，api-ai.jd.com color 网关），
+	// 上游为自研 color gateway 协议：POST {base}/api?appid=joycode_ide&functionId=<fn>&t=<ms>&sign=<HMAC-SHA256>，
+	// 签名密钥硬编码于 JoyCode 客户端；聊天 functionId=chat_completions，SSE 响应为
+	// 标准 OpenAI Chat Completions chunk 形态。账号凭据为 JoyCode 客户端登录态
+	// （ptKey + tenant + userId），无独立刷新接口。
+	PlatformJoycode = "joycode"
+	// PlatformDoubao 是豆包工作平台：扫码登录取会话 cookie，签到走 www.doubao.com alice/ug 域，不做聊天转发。
+	PlatformDoubao = "doubao"
+	// PlatformDevEco 是 DevEco Code 平台（华为开源鸿蒙 AI Agent，gitcode.com/openharmony-sig/deveco-code，
+	// 基于 OpenCode 扩展）。上游为华为 MaaS 网关：POST {base}/sse/codeGenie/maas/v2/chat/completions
+	// （非流式改路径为 /sse/codeGenie/maas/v2/no-stream/chat/completions），鉴权为 Bearer accessToken
+	// （30 分钟短票，可用长期 jwtToken 经 authrouter 换新票）。模型目录 GET {base}/codeGenie/modelConfig，
+	// 响应为 OpenAI Chat Completions 同构协议。登录为华为账号浏览器授权 → tempToken → jwtToken。
+	PlatformDevEco    = "deveco"
 	PlatformComposite = "composite"
 )
 

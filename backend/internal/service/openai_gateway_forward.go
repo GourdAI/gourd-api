@@ -1369,6 +1369,16 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 		// /v1/responses）：同语义收敛到 raw-CC 回退，由 trae 专用发送管线出站。
 		return true
 	}
+	if account.IsJoycode() {
+		// JoyCode 上游只有 color 网关的 chat_completions SSE 端点（无
+		// /v1/responses）：同语义收敛到 raw-CC 回退，由 joycode 专用发送管线出站。
+		return true
+	}
+	if account.IsDevEco() {
+		// DevEco 上游只有 MaaS 网关的 chat/completions 端点（无 /v1/responses）：
+		// 同语义收敛到 raw-CC 回退，由 deveco 专用发送管线出站。
+		return true
+	}
 	if account.IsCNProvider() {
 		// CN 的显式协议配置优先于异步探针 Extra；adaptive 仅 DeepSeek / Kimi
 		// 有原生 Responses，GLM 回退 Chat Completions。

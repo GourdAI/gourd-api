@@ -133,7 +133,7 @@ func TestWorkBuddyQueryCreditsAggregatesPackagesAndPersistsSnapshot(t *testing.T
 	require.Equal(t, []string{"/v2/billing/meter/get-user-resource"}, gotPaths)
 	require.Equal(t, "Bearer at-1", gotAuth)
 	require.Equal(t, "u-1", gotUserID)
-	require.Equal(t, "WorkBuddy/"+workbuddyClientVersion, gotUA, "billing 域 UA 单段覆写")
+	require.Equal(t, "axios/1.16.1", gotUA, "billing 域 UA 为 axios 默认串（真机 21/21 条抓包）")
 	require.Contains(t, gotBody, `"ProductCode":"p_tcaca"`)
 	require.Contains(t, gotBody, `"Status":[0,3]`)
 	mu.Unlock()

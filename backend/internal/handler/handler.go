@@ -25,6 +25,9 @@ type AdminHandlers struct {
 	QoderCredits           *admin.QoderCreditsHandler
 	TraeCredits            *admin.TraeCreditsHandler
 	TraeOAuth              *admin.TraeLoginHandler
+	JoycodeOAuth           *admin.JoycodeLoginHandler
+	DevEcoOAuth            *admin.DevEcoLoginHandler
+	Doubao                 *admin.DoubaoHandler
 	CNProvider             *admin.CNProviderHandler
 	Proxy                  *admin.ProxyHandler
 	Redeem                 *admin.RedeemHandler

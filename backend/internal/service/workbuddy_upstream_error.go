@@ -73,6 +73,29 @@ var workbuddyBillingSessionErrorCodes = map[int]struct{}{
 	401: {},
 }
 
+// workbuddyCodeRefreshTokenRevoked 上游 refresh 端点的「refresh_token 已被撤销」码
+// （2026-12-21 批量 401 事件一手样本：HTTP 401 +
+// {"code":12153,"msg":"refresh token failed:idsvc token: invalid_grant: refresh token revoked"}，
+// 六个账号同时命中、同批签发；同期未受影响的账号刷新正常，排除接口/代码问题）。
+const workbuddyCodeRefreshTokenRevoked = 12153
+
+// errWorkbuddyRefreshTokenRevoked refresh_token 被上游撤销的哨兵错误。
+//
+// 【为什么要哨兵而不是纯文本匹配】token_refresh_service.isNonRetryableRefreshError
+// 靠子串 "invalid_grant" 判不可重试。WorkBuddy 的 12153 响应体在部分形态下**不含**
+// "invalid_grant" 字面（如 {"code":12153,"msg":"refresh token revoked"}），文本匹配
+// 会漏判 → 走重试 → 反复盲打已死的票。哨兵 + errors.Is 让「撤销」在任何响应形态下
+// 都被识别为不可自愈，直接落 SetError + 调度阻断告警（token_refresh_non_retryable），
+// 与 OpenAI token_revoked 的既有处置同语义。
+var errWorkbuddyRefreshTokenRevoked = errors.New("workbuddy refresh token revoked (re-login required)")
+
+// isWorkbuddyRefreshTokenRevokedError 报告刷新错误是否为 refresh_token 被撤销
+// （供 isNonRetryableRefreshError 消费；判定基于哨兵 + 上游码双重证据，
+// 不做宽泛文案猜测）。
+func isWorkbuddyRefreshTokenRevokedError(err error) bool {
+	return err != nil && errors.Is(err, errWorkbuddyRefreshTokenRevoked)
+}
+
 // classifyWorkbuddyBillingError 把 billing 域业务码映射为处置分类。
 func classifyWorkbuddyBillingError(code int) workbuddyUpstreamErrorClass {
 	if code == 0 {

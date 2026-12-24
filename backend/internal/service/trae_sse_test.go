@@ -527,3 +527,86 @@ func TestTraeStreamErrorFormatting(t *testing.T) {
 	require.Equal(t, "plain message", (&traeStreamError{Message: "plain message"}).Error())
 	require.Equal(t, "boom (code=1001)", (&traeStreamError{Code: "1001", Message: "boom"}).Error())
 }
+
+// TestTraeSSEUsageCacheZeroIsPreservedNotFabricated 账实护栏（2026-11-26 线上实测）。
+//
+// 上游已切到 llm_raw_chat_v2 管线：缓存折扣确实发生（账单侧同前缀冷热请求
+// 1.2352 vs 0.3976 credits），但 token_usage 帧恒报
+// cache_read_input_tokens=0 / cache_creation_input_tokens=0 / cluster=normal_context，
+// metadata.prompt_cache_pool_record=null，账单 extra_info 的 cache_read_token 亦为 0。
+// 请求体侧已穷举 A/B：cache_control 断点（system/user/both）、prompt_cache_key、
+// session_id/conversation_id、官方强类型字段集、三种 function 全部不改变结果
+// （详见 traeStableConversationID 勘误）。⇒ 上游当前不提供任何可入账的缓存 token 数，
+// 网关必须如实透传 0；把「没测到」替上游编造成命中或直接抹掉，都是伪造测量。
+func TestTraeSSEUsageCacheZeroIsPreservedNotFabricated(t *testing.T) {
+	t.Parallel()
+	const usageFrame = `{"prompt_tokens":5239,"completion_tokens":137,"total_tokens":5376,` +
+		`"cache_creation_input_tokens":0,"cache_read_input_tokens":0,` +
+		`"cache_creation_input_tokens_total":0,"cache_read_input_tokens_total":0,` +
+		`"cluster":"normal_context"}`
+	stream := sseStream(
+		sseEvent("metadata", `{"session_id":"probe","prompt_cache_pool_record":null}`),
+		sseEvent("output", `{"response":"OK"}`),
+		sseEvent("token_usage", usageFrame),
+		sseEvent("done", `{"finish_reason":"stop"}`),
+	)
+
+	// 流式归一：usage 必须与上游帧逐字一致（原样拷贝，零值不丢也不造）。
+	out := readAllTrae(t, traeNewSSEReader(strings.NewReader(stream), traeStreamMeta{}))
+	var streamUsage map[string]any
+	for _, frame := range contentFrames(t, out) {
+		if u, ok := decodeFrame(t, frame)["usage"].(map[string]any); ok && len(u) > 0 {
+			streamUsage = u
+		}
+	}
+	require.NotNil(t, streamUsage, "token_usage 帧必须转成 usage")
+	require.EqualValues(t, 0, streamUsage["cache_read_input_tokens"])
+	require.EqualValues(t, 0, streamUsage["cache_creation_input_tokens"])
+	require.Equal(t, "normal_context", streamUsage["cluster"])
+	require.EqualValues(t, 5239, streamUsage["prompt_tokens"])
+	require.NotContains(t, streamUsage, "prompt_tokens_details",
+		"不得像 WorkBuddy 那样臆造 cached_tokens 映射：Trae 用标准字段，上游没给就是没给")
+
+	// 非流式聚合路径同口径。
+	raw, err := traeAggregateSSE(strings.NewReader(stream), traeStreamMeta{Model: "glm-5.2"})
+	require.NoError(t, err)
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(raw, &resp))
+	aggUsage := resp["usage"].(map[string]any)
+	require.EqualValues(t, 0, aggUsage["cache_read_input_tokens"])
+	require.EqualValues(t, 0, aggUsage["cache_creation_input_tokens"])
+	require.Equal(t, "normal_context", aggUsage["cluster"])
+}
+
+// TestTraeSSEUsageNonZeroCachePassesThrough 护栏的另一半：一旦上游恢复下发真实
+// 缓存明细（字段不变、值非零），归一层必须原样带出——证明「上游修好后本仓无需
+// 改代码」，现状的 0 不是本层漏解析或字段映射错误。
+func TestTraeSSEUsageNonZeroCachePassesThrough(t *testing.T) {
+	t.Parallel()
+	const usageFrame = `{"prompt_tokens":1000,"completion_tokens":20,"total_tokens":1020,` +
+		`"cache_creation_input_tokens":300,"cache_read_input_tokens":8000}`
+	stream := sseStream(
+		sseEvent("output", `{"response":"OK"}`),
+		sseEvent("token_usage", usageFrame),
+		sseEvent("done", `{"finish_reason":"stop"}`),
+	)
+	out := readAllTrae(t, traeNewSSEReader(strings.NewReader(stream), traeStreamMeta{}))
+	var usage map[string]any
+	for _, frame := range contentFrames(t, out) {
+		if u, ok := decodeFrame(t, frame)["usage"].(map[string]any); ok && len(u) > 0 {
+			usage = u
+		}
+	}
+	require.NotNil(t, usage)
+	require.EqualValues(t, 8000, usage["cache_read_input_tokens"])
+	require.EqualValues(t, 300, usage["cache_creation_input_tokens"])
+
+	// 聚合路径同样原样带出。
+	raw, err := traeAggregateSSE(strings.NewReader(stream), traeStreamMeta{Model: "glm-5.2"})
+	require.NoError(t, err)
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(raw, &resp))
+	aggUsage := resp["usage"].(map[string]any)
+	require.EqualValues(t, 8000, aggUsage["cache_read_input_tokens"])
+	require.EqualValues(t, 300, aggUsage["cache_creation_input_tokens"])
+}

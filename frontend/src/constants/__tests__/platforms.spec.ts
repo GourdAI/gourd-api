@@ -14,7 +14,10 @@ const concretePlatforms = [
   'opencode_go',
   'workbuddy',
   'qoder',
-  'trae'
+  'trae',
+  'doubao',
+  'joycode',
+  'deveco'
 ]
 
 describe('platform option catalogs', () => {
@@ -22,9 +25,9 @@ describe('platform option catalogs', () => {
     expect(CONCRETE_PLATFORM_OPTIONS.map((option) => option.value)).toEqual(concretePlatforms)
   })
 
-  it('adds composite for group-backed filters', () => {
+  it('adds composite for group-backed filters without account-only platforms', () => {
     expect(GROUP_PLATFORM_OPTIONS.map((option) => option.value)).toEqual([
-      ...concretePlatforms,
+      ...concretePlatforms.filter((platform) => platform !== 'doubao'),
       'composite'
     ])
   })

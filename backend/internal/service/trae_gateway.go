@@ -61,7 +61,10 @@ func (s *OpenAIGatewayService) forwardTraeChatCompletions(
 
 	SetActualOpenAIUpstreamEndpoint(c, traeChatPath)
 
-	resp, err := s.sendTraeUpstreamRequest(ctx, c, account, upstreamBody, clientStream)
+	// 聊天通道 + 任务接口回落（4011/4021 独立额度池）：决策与状态机见
+	// trae_task_fallback.go。任务通道成功时实际端点是 create_agent_task，
+	// 由 sendTraeTaskChannel 内部经 SetActualOpenAIUpstreamEndpoint 改写。
+	resp, err := s.sendTraeChatOrTask(ctx, c, account, upstreamBody, clientStream)
 	if err != nil {
 		return nil, err
 	}
@@ -69,6 +72,14 @@ func (s *OpenAIGatewayService) forwardTraeChatCompletions(
 
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		// 【2026-12-24 实测新增】上游对同一拒绝存在两种传输形态：HTTP 200 + 流内
+		// event:error（1005/1001/4001 等），以及 HTTP 403 + JSON 体（4011/4021
+		// access_rejected [U002]）。后者此前完全无 Trae 处置：不落账号状态、不出
+		// 429/Retry-After、无「重登无效」提示。先过 Trae 业务码分级，字典外码返回
+		// nil 继续走通用 failover 链路。
+		if foErr := s.handleTraeHTTPErrorBody(ctx, c, account, resp, respBody, upstreamMsg); foErr != nil {
+			return nil, foErr
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -82,8 +93,20 @@ func (s *OpenAIGatewayService) forwardTraeChatCompletions(
 	} else {
 		result, forwardErr = s.bufferRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
+	if forwardErr == nil {
+		// 成功即清除该账号的 4011 持续限流标记（work2api rateAnswered 同款语义：
+		// 成功响应说明额度/限流已恢复，后续冷却判定从头开始）。
+		traeClearRateLimitOnSuccess(account.ID)
+	}
 	if result != nil {
-		result.UpstreamEndpoint = traeChatPath
+		// 任务通道成功时实际端点是 create_agent_task（sendTraeTaskChannel 已经
+		// SetActualOpenAIUpstreamEndpoint 写入）；以 ctx 里的真实端点为准，缺省
+		// 回落聊天端点。
+		if endpoint := GetActualOpenAIUpstreamEndpoint(c); endpoint != "" {
+			result.UpstreamEndpoint = endpoint
+		} else {
+			result.UpstreamEndpoint = traeChatPath
+		}
 	}
 	return result, forwardErr
 }

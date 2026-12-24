@@ -42,6 +42,10 @@ func fixedProtocolAccountModels(account *service.Account) []claude.Model {
 		defaults = service.DefaultTraeModelIDs()
 	case account.IsQoderPlatform():
 		defaults = service.DefaultQoderModelIDs()
+	case account.IsJoycode():
+		defaults = service.DefaultJoycodeModelIDs()
+	case account.IsDevEco():
+		defaults = service.DefaultDevEcoModelIDs()
 	default:
 		return nil
 	}

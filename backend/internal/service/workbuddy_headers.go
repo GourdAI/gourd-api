@@ -46,18 +46,18 @@ import (
 )
 
 const (
-	// workbuddyClientVersion UA 的 `WorkBuddy/<ver>` 段与 X-IDE-Version。
-	// 2026-11-01 从 5.5.4 抬到 5.9.3：两个独立一手来源交叉印证国服稳态 UA 为
-	// `WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0` —— magpie 插件 0.1.46 的
-	// migrate_workbuddy.go，以及 dsh-workbuddy-panel server-v1.15.0 对 5.9.3/5.9.4
-	// 的 app.asar 静态比对（20 个关键构造器 20/20 相同）。用户侧 11140 报错原文里的
-	// `App Version: 5.9.2` 也是同代。
+	// workbuddyClientVersion UA 的 `WorkBuddy/<ver>` 段、X-IDE-Version 与 X-Client-Version。
+	// 2026-12-23 从 5.9.3 抬到 5.13.1（CN 当前分发包）：开源参考项目 workbuddy2api-panel
+	// （misakano7545）按本机 5.13.1 分发包与 /v2/report 真机 body 双证 ——
+	// install-manifest appVersion=5.13.1，动态抓包 UA 为
+	// `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`。旧值 5.9.3 已落后四代，
+	// 且全池送同一个陈旧版本号是一枚静态、跨账号一致的识别键。
 	// 【性质要说清楚】这是「追官方版本」的军备竞赛项，官方每次发版就重新陈旧，
-	// 不得当成安全修复。旧值 5.5.4 已落后两代，且全池送同一个陈旧版本号是一枚
-	// 静态、跨账号一致的识别键。
-	workbuddyClientVersion = "5.9.3"
-	// workbuddyCLIVersion UA 的 `CLI/<ver>` 段（同上来源，内置 CLI 2.165.0）。
-	workbuddyCLIVersion = "2.165.0"
+	// 不得当成安全修复。
+	workbuddyClientVersion = "5.13.1"
+	// workbuddyCLIVersion UA 的 `CLI/<ver>` 段（CN 5.13.1 分发包内置 @genie/agent-cli
+	// 2.185.0；随包走、不是全局值，GL 包为 2.181.0，本仓 chat 恒按 CN 形态发）。
+	workbuddyCLIVersion = "2.185.0"
 
 	// workbuddyOriginCN / workbuddyOriginGlobal Origin/Referer 基础域（按 realm 切换）。
 	workbuddyOriginCN     = "https://www.codebuddy.cn"
@@ -95,6 +95,11 @@ const (
 
 	// workbuddyGlobalDomain global realm 显式声明的国际版域（与 Origin/Referer 同域）。
 	workbuddyGlobalDomain = "www.workbuddy.ai"
+	// workbuddyChatDomain CN chat/RPC 出站恒带的 X-Domain 裸主机名。
+	// 【2026-12-23 真机对齐】CN 客户端 X-Domain 恒为 `www.workbuddy.cn`（billing 的
+	// API 主机名），不是 base URL 的 copilot.tencent.com、也不是 codebuddy.cn。
+	// 该头缺失或送错值都是可判别形态（客户端从无「缺 X-Domain 的 chat/refresh」）。
+	workbuddyChatDomain = "www.workbuddy.cn"
 )
 
 // workbuddyUAFor 组装默认出站 UA（官方桌面端形状）：
@@ -193,29 +198,38 @@ func workbuddyValidTraceID(s string) bool {
 
 // applyWorkbuddyCommonHeaders 设置所有 WorkBuddy API 共享的请求头。
 //
+// 【2026-12-23 真机对齐（对照 workbuddy2api-panel @ 2026-12-23 HEAD 的逐头取证）】
+// 桌面端 RPC 层（node fetch 发出）的真机形态是：
+//   - **不发** Origin / Referer / X-Requested-With / X-CodeBuddy-Request / Accept-Language
+//     （5.9.3 全量 661 条扫描：没有一条把 codebuddy.cn 当 Origin；RPC 族 26/26 无 XRW、
+//     无 AL；x-codebuddy-request 只出现在 chat 的 7/7 条）；
+//   - 恒发 X-Product: SaaS、Accept-Encoding: gzip, compress, deflate, br、
+//     X-Request-ID（32 hex 纯随机）、X-Client-Version / X-Client-Platform / X-Client-Product。
+// 旧实现在 common 层给全链路塞 Origin/Referer/XRW/X-CodeBuddy-Request/Accept-Language，
+// 等于给每个 refresh/轻请求都盖一层浏览器痕迹 + 一个客户端从不发的头 —— 这些正是
+// 上游风控最便宜的判别特征。chat 专属头（XRW、x-codebuddy-request、X-Conversation-* 等）
+// 由 applyWorkbuddyChatHeaders 自己补，口径不变。
+//
 // 【2026-11-01 剔除清单：只删「官方不发、且值全池恒定」的自造头】
 //   - X-Machine-ID / X-Session-ID　—— 按 uid 派生的永久常量设备号。9router #4946
 //     独立做出同样判断并从 chat 头删除，原文：「实测对话请求不带这两个（只用于反馈
 //     上报），而网关发的是每账号恒定派生值，**本身就是一处「网关特征」**」。
-//
-// 【不删清单（本仓一度误删，已按官方 app.asar 逐字证据恢复）】
-//   - x-codebuddy-request: 1　—— 官方 applyGatewayHeaders 逐字发；
-//   - X-Agent-Purpose: conversation / X-Agent-Intent: craft　—— 同上；
-//   - Accept-Language　—— Electron 必带，只把值改成浏览器真实形状（主语言+q 兜底）；
-//   - X-IDE-* / X-Request-ID　—— 官方发，但收进账号级开关（见 chatHeaders）。
-//
-// 两个清单的区分口径：**以官方客户端实际字节为准，不以第三项目的为准**。目标是
-// 「过闸门」的项目（9router、dsh 插件）可以删官方头，目标是「像官方」的我们不能。
 func applyWorkbuddyCommonHeaders(req *http.Request, creds WorkbuddyCredentials, account *Account, realm string) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", workbuddyAcceptDefault)
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	origin := workbuddyOriginFor(realm)
-	req.Header.Set("Origin", origin)
-	req.Header.Set("Referer", origin+"/")
+	req.Header.Set("Accept-Encoding", "gzip, compress, deflate, br")
 	req.Header.Set("User-Agent", workbuddyUAFor(realm))
-	req.Header.Set("Accept-Language", workbuddyAcceptLanguageFor(realm))
-	req.Header.Set("X-CodeBuddy-Request", workbuddyCodeBuddyRequest)
+	req.Header.Set("X-Product", workbuddyProductName)
+	req.Header.Set("X-Request-ID", workbuddyNewMessageID())
+	// X-Client-* 三头（5.11.3+ 桌面端全局注入，chat/refresh/billing 全路径覆盖）：
+	// 版本段随 workbuddyClientVersion，产品段按 realm（CN=WorkBuddy、global=workbuddy-ai）。
+	req.Header.Set("X-Client-Version", workbuddyClientVersion)
+	req.Header.Set("X-Client-Platform", "windows")
+	if realm == "global" {
+		req.Header.Set("X-Client-Product", "workbuddy-ai")
+	} else {
+		req.Header.Set("X-Client-Product", "WorkBuddy")
+	}
 	// creds/account 不参与本函数头构造：按 uid 派生的 X-Machine-ID / X-Session-ID 已
 	// 剔除。保留形参以免扰动六个调用点的签名与既有测试形状。
 	_ = creds
@@ -493,12 +507,20 @@ func workbuddyResolveConversationID(body []byte) string {
 }
 
 // applyWorkbuddyChatHeaders 在 common 之上加 chat 专属的账号头。
-// 缺省字段用 X-No-* 约定（与 CodeBuddy 官方 CLI 一致）。
+//
+// 【2026-12-23 真机对齐】chat 是 RPC 层里唯一带 X-Requested-With / x-codebuddy-request
+// 的业务链（5.9.3 真机：chat 7/7 带 x-codebuddy-request + XRW，busy/report/refresh 等
+// 30+ 条一条都没有），故这两个头从 common 层移到这里补发。Accept 收窄为
+// `application/json`（官方 chat 只发这一值，照样收 SSE 流；旧值多带 ", text/event-stream"
+// 属自造）。X-No-* 哨兵是 CodeBuddy CLI 的约定、不是 WorkBuddy 桌面端形态
+// （真机个人号 chat 两个方向都不发），桌面端形态是「只发有值的」。
 func applyWorkbuddyChatHeaders(req *http.Request, creds WorkbuddyCredentials, account *Account, realm string, meta workbuddyChatMeta) {
 	applyWorkbuddyCommonHeaders(req, creds, account, realm)
-	// chat 流式 Accept：显式声明 text/event-stream（本仓出站恒被 PrepareWorkbuddyBody
-	// 强制 stream:true，该声明与真实流式请求形状一致）。
-	req.Header.Set("Accept", "application/json, text/event-stream")
+	// chat 链 Accept 收窄为官方值：客户端只发 application/json，照样收 SSE 流。
+	req.Header.Set("Accept", "application/json")
+	// chat 链必带的两个专属头（common 层已不再发）：
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("X-CodeBuddy-Request", workbuddyCodeBuddyRequest)
 	if at := strings.TrimSpace(creds.AccessToken); at != "" {
 		req.Header.Set("Authorization", "Bearer "+at)
 	} else {
@@ -510,26 +532,27 @@ func applyWorkbuddyChatHeaders(req *http.Request, creds WorkbuddyCredentials, ac
 		req.Header.Set("X-No-User-Id", "1")
 	}
 	// 安全红线：绝不在 chat 请求里携带 X-Refresh-Token。
-	// 企业与域头按 realm 分发：CN 走 EnterpriseID/Domain 原样透传（缺省 X-No-*）；
-	// global 账号统一覆写为国际客户端形态（X-No-Enterprise-Id=1 声明无企业 +
-	// X-Domain=www.workbuddy.ai 声明国际版域，不回退登录会话原值）。
+	// 企业与域头按 realm 分发：CN 恒发 X-Domain（真机 chat 恒带裸主机名），
+	// EnterpriseID 只发有值的；global 统一覆写为国际客户端形态。
 	if realm == "global" {
-		req.Header.Set("X-No-Enterprise-Id", "1")
-		req.Header.Set("X-Domain", workbuddyGlobalDomain)
-	} else {
 		if ent := strings.TrimSpace(creds.EnterpriseID); ent != "" {
 			req.Header.Set("X-Enterprise-Id", ent)
-		} else {
-			req.Header.Set("X-No-Enterprise-Id", "1")
 		}
 		if d := strings.TrimSpace(creds.Domain); d != "" {
 			req.Header.Set("X-Domain", d)
 		} else {
-			req.Header.Set("X-No-Department-Info", "1")
+			req.Header.Set("X-Domain", workbuddyGlobalDomain)
+		}
+	} else {
+		if ent := strings.TrimSpace(creds.EnterpriseID); ent != "" {
+			req.Header.Set("X-Enterprise-Id", ent)
+		}
+		if d := strings.TrimSpace(creds.Domain); d != "" {
+			req.Header.Set("X-Domain", d)
+		} else {
+			req.Header.Set("X-Domain", workbuddyChatDomain)
 		}
 	}
-	// X-Product：官方恒发，值 "SaaS"（此前送 "WorkBuddy" 与官方 bundle 不符）。
-	req.Header.Set("X-Product", workbuddyProductName)
 	// 官方渠道意图头（app.asar applyGatewayHeaders 逐字）：保留。
 	req.Header.Set("X-Agent-Purpose", workbuddyAgentPurpose)
 	req.Header.Set("X-Agent-Intent", workbuddyAgentIntent)
@@ -620,22 +643,47 @@ func applyWorkbuddyRefreshHeaders(req *http.Request, creds WorkbuddyCredentials,
 	if ent := strings.TrimSpace(creds.EnterpriseID); ent != "" {
 		req.Header.Set("X-Enterprise-Id", ent)
 	}
-	// X-Auth-Refresh-Source 对齐参考实现 refreshHeaders 的取值 "workbuddy"。
-	// 此前送 "plugin"：那是 workbuddy2api 时代的值，现在两家已不同源，且它字面
-	// 自报「插件渠道」——正是渠道校验最想看的读数。
-	req.Header.Set("X-Auth-Refresh-Source", "workbuddy")
+	// 【2026-12-23 真机翻证】X-Auth-Refresh-Source 官方客户端逐字为 "plugin"：
+	// workbuddy2api-panel 按 5.9.3 真机 idx 556 抓包对齐（D3），我们此前送 "workbuddy"
+	// 是「自报渠道」推理的产物，与真机不符 —— 该头是渠道校验最想看的读数，必须逐字对齐。
+	req.Header.Set("X-Auth-Refresh-Source", "plugin")
+	// refresh 真机**双发票**：Authorization: Bearer <旧 access_token> 与 X-Refresh-Token
+	// 并存（idx 556 两行并存）。旧实现只发 X-Refresh-Token，漏了这个头。
+	// 注意与 chat 相反——chat 绝不带 X-Refresh-Token，refresh 则双发。
+	if at := strings.TrimSpace(creds.AccessToken); at != "" {
+		req.Header.Set("Authorization", "Bearer "+at)
+	} else {
+		req.Header.Set("X-No-Authorization", "1")
+	}
+	// X-User-Id / X-Domain：真机 refresh 三头齐全（X-Request-ID 已由 common 层发）。
+	// X-Domain 缺失同样是可判别形态；CN 恒为裸主机名，不是 base 的 copilot.tencent.com。
+	if uid := strings.TrimSpace(creds.UID); uid != "" {
+		req.Header.Set("X-User-Id", uid)
+	}
+	if d := strings.TrimSpace(creds.Domain); d != "" {
+		req.Header.Set("X-Domain", d)
+	} else if realm == "global" {
+		req.Header.Set("X-Domain", workbuddyGlobalDomain)
+	} else {
+		req.Header.Set("X-Domain", workbuddyChatDomain)
+	}
+	// 设备风控头：凭据 DeviceToken 非空才注入（真机 refresh 也带；空则不发，不伪造）。
+	if dt := strings.TrimSpace(creds.DeviceToken); dt != "" {
+		req.Header.Set("X-Device-Token", dt)
+	}
 }
 
 // applyWorkbuddyBillingHeaders billing 域（积分查询 / 每日签到）请求头。
 // 与 chat 域头组的差异（对齐官方 billing 白名单头组，workbuddy2api BillingHeaders）：
-//   - UA 覆写为单段 `WorkBuddy/<ver>`（官方 banner/check-in 显式覆写形态，不带 CLI 段）；
+//   - UA 覆写为 axios 默认串（真机 2026-10-20 双版本抓包：billing 层 21/21 条全是
+//     `axios/1.16.1`，不带任何品牌段；旧值 `WorkBuddy/<ver>` 单段是推理产物）；
 //   - 带 Authorization: Bearer <access_token> 与 X-User-Id；
-//   - CN 带 X-Enterprise-Id + X-Tenant-Id；global 显式声明无企业 + 国际域；
+//   - CN 带 X-Enterprise-Id + X-Tenant-Id（只发有值的）；X-Domain 恒发裸主机名；
 //   - 绝不携带 X-Refresh-Token。
 func applyWorkbuddyBillingHeaders(req *http.Request, creds WorkbuddyCredentials, account *Account, realm string) {
 	applyWorkbuddyCommonHeaders(req, creds, account, realm)
-	// billing 白名单接口的单段 UA 覆写（不带 CLI 段）。
-	req.Header.Set("User-Agent", "WorkBuddy/"+workbuddyClientVersion)
+	// billing 层的真机 UA：axios 实例默认串，无品牌段。
+	req.Header.Set("User-Agent", "axios/1.16.1")
 	if at := strings.TrimSpace(creds.AccessToken); at != "" {
 		req.Header.Set("Authorization", "Bearer "+at)
 	} else {
@@ -643,24 +691,17 @@ func applyWorkbuddyBillingHeaders(req *http.Request, creds WorkbuddyCredentials,
 	}
 	if uid := strings.TrimSpace(creds.UID); uid != "" {
 		req.Header.Set("X-User-Id", uid)
-	} else {
-		req.Header.Set("X-No-User-Id", "1")
 	}
-	if realm == "global" {
-		req.Header.Set("X-No-Enterprise-Id", "1")
+	if ent := strings.TrimSpace(creds.EnterpriseID); ent != "" {
+		req.Header.Set("X-Enterprise-Id", ent)
+		req.Header.Set("X-Tenant-Id", ent)
+	}
+	if d := strings.TrimSpace(creds.Domain); d != "" {
+		req.Header.Set("X-Domain", d)
+	} else if realm == "global" {
 		req.Header.Set("X-Domain", workbuddyGlobalDomain)
 	} else {
-		if ent := strings.TrimSpace(creds.EnterpriseID); ent != "" {
-			req.Header.Set("X-Enterprise-Id", ent)
-			req.Header.Set("X-Tenant-Id", ent)
-		} else {
-			req.Header.Set("X-No-Enterprise-Id", "1")
-		}
-		if d := strings.TrimSpace(creds.Domain); d != "" {
-			req.Header.Set("X-Domain", d)
-		} else {
-			req.Header.Set("X-No-Department-Info", "1")
-		}
+		req.Header.Set("X-Domain", workbuddyChatDomain)
 	}
 	// 设备风控头：凭据 DeviceToken 非空才注入（空则不注入，优雅降级）。
 	if dt := strings.TrimSpace(creds.DeviceToken); dt != "" {

@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"io"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -269,3 +271,47 @@ func TestClientRequestedModelUsesCompositePublicModel(t *testing.T) {
 	require.Equal(t, "public-alias", fields.ChannelMappedModel)
 	require.Equal(t, "public-alias\u2192gpt-5", fields.ModelMappingChain)
 }
+
+// 回归：/openai/v1/chat/completions 的渠道映射分支不经过 bindRequestedReasoningEffort，
+// stampOpenAIRequestedReasoningEffort 必须能从请求体兜底提取客户端显式请求的 effort，
+// 避免 usage_log 把模型族归一化（max→xhigh）误显示为「请求被降级」。
+func TestStampOpenAIRequestedReasoningEffortFallsBackToRequestBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("context未绑定时从请求体提取max", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/openai/v1/chat/completions",
+			strings.NewReader(`{"model":"minimax-m4","reasoning":{"effort":"max"},"messages":[]}`))
+		result := &service.OpenAIForwardResult{ReasoningEffort: ptr("xhigh")}
+		stampOpenAIRequestedReasoningEffort(result, c)
+		require.NotNil(t, result.RequestedReasoningEffort)
+		require.Equal(t, "max", *result.RequestedReasoningEffort)
+		// 请求体必须可读（下游 Forward 还要用）
+		rest, err := io.ReadAll(c.Request.Body)
+		require.NoError(t, err)
+		require.True(t, gjson.ValidBytes(rest))
+		require.Equal(t, "minimax-m4", gjson.GetBytes(rest, "model").String())
+	})
+
+	t.Run("context已绑定时优先用context值且不读body", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"gpt-5.4","reasoning":{"effort":"max"}}`))
+		c.Request = c.Request.WithContext(service.WithRequestedReasoningEffort(c.Request.Context(), "high"))
+		result := &service.OpenAIForwardResult{}
+		stampOpenAIRequestedReasoningEffort(result, c)
+		require.NotNil(t, result.RequestedReasoningEffort)
+		require.Equal(t, "high", *result.RequestedReasoningEffort)
+	})
+
+	t.Run("已有值不覆盖", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/openai/v1/chat/completions",
+			strings.NewReader(`{"model":"minimax-m4","reasoning_effort":"max"}`))
+		result := &service.OpenAIForwardResult{RequestedReasoningEffort: ptr("medium")}
+		stampOpenAIRequestedReasoningEffort(result, c)
+		require.Equal(t, "medium", *result.RequestedReasoningEffort)
+	})
+}
+
+func ptr(s string) *string { return &s }

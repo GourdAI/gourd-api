@@ -21,6 +21,9 @@ import grokAPI from './grok'
 import workbuddyAPI from './workbuddy'
 import qoderAPI from './qoder'
 import traeAPI from './trae'
+import joycodeAPI from './joycode'
+import devecoAPI from './deveco'
+import doubaoAPI from './doubao'
 import cnProvidersAPI from './cnProviders'
 import userAttributesAPI from './userAttributes'
 import opsAPI from './ops'
@@ -62,6 +65,9 @@ export const adminAPI = {
   workbuddy: workbuddyAPI,
   qoder: qoderAPI,
   trae: traeAPI,
+  joycode: joycodeAPI,
+  deveco: devecoAPI,
+  doubao: doubaoAPI,
   cnProviders: cnProvidersAPI,
   userAttributes: userAttributesAPI,
   ops: opsAPI,
@@ -101,6 +107,9 @@ export {
   workbuddyAPI,
   qoderAPI,
   traeAPI,
+  joycodeAPI,
+  devecoAPI,
+  doubaoAPI,
   cnProvidersAPI,
   userAttributesAPI,
   opsAPI,

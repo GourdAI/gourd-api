@@ -151,6 +151,13 @@ security:
       - "generativelanguage.googleapis.com"
       - "cloudcode-pa.googleapis.com"
       - "*.openai.azure.com"
+      # 豆包工作（扫码取凭据 / 额度查询 / 每日签到）出站域名。
+      # 注意：配置文件列表会整体覆盖代码默认值，开启白名单时务必保留此项。
+      - "www.doubao.com"
+      # JoyCode 出站域名：color 网关（聊天/模型目录）+ 登录初始化/凭据校验域。
+      # 缺 joycode-api.jd.com 时浏览器授权登录会直接被 URL 安全策略拒绝（403）。
+      - "api-ai.jd.com"
+      - "joycode-api.jd.com"
     # Allowed hosts for pricing data download
     # 允许下载定价数据的主机列表
     pricing_hosts:
@@ -565,6 +572,18 @@ gateway:
     account_gap_min_seconds: 180
     account_gap_max_seconds: 480
     tls_fingerprint_enabled: true
+
+  # Doubao (豆包工作) daily check-in credits.
+  # 扫码登录取会话 cookie，积分查询 / 每日签到走 www.doubao.com alice/ug 域，不做聊天转发。
+  # checkin_hours is evaluated in the server local timezone: 09:00 is the first attempt of the
+  # day, 21:00 is the fallback retry. 错峰参数语义与 gateway.trae.* 同名项完全一致。
+  doubao:
+    checkin_enabled: true
+    checkin_hours: [9, 21]
+    spread_window_seconds: 43200
+    account_gap_min_seconds: 180
+    account_gap_max_seconds: 480
+
   # HTTP upstream connection pool settings (HTTP/2 + multi-proxy scenario defaults)
   # HTTP 上游连接池配置（HTTP/2 + 多代理场景默认值）
   # Max idle connections across all hosts

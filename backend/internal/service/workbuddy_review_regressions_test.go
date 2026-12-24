@@ -179,21 +179,40 @@ func TestWorkbuddyRefreshPrefersUpstreamExpiresIn(t *testing.T) {
 		"expiresIn 是上游明文权威值，必须优先于 JWT 推导")
 }
 
-// 三处刷新实现（网关 / 积分签到 / 账号测试）各有一份写回逻辑，必须同口径。
-// 这里只校验「都不再无条件保留旧 expires_at」这条不变量：用源码级断言防止有人
-// 在某一处回退成旧写法（三份实现无法在同一夹具里同时驱动，硬造会失真）。
+// 刷新写回已收敛到单一函数 applyWorkbuddyRefreshEnvelope（网关 / 后台刷新器 /
+// 账号测试 / 积分签到四条路径共用，见 workbuddy_client.go）。源码级不变量随之升级：
+// 不再逐文件检查复制的写回片段（复制本身就是被消灭的对象），改为钉两条更强的：
+//  1. JWT exp 兜底 + 旧值清除语义必须存在于唯一实现里；
+//  2. 四条路径都必须调用该函数、不得残留旧的复制写回（否则收敛会被静默回退）。
 func TestWorkbuddyRefreshWritersAllCarryJWTExpiryFallback(t *testing.T) {
 	t.Parallel()
+	// 1) 单一实现的不变量：JWT exp 兜底 + 无法得知时清掉旧 expires_at。
+	shared := mustReadServiceSource(t, "workbuddy_client.go")
+	require.Contains(t, shared, `else if exp := workbuddyJWTExpiry(env.Data.AccessToken); exp > 0 {`,
+		"applyWorkbuddyRefreshEnvelope 必须带 JWT exp 兜底（与刷新器/其它刷新路径同源）")
+	require.Contains(t, shared, `delete(next, "expires_at")`,
+		"applyWorkbuddyRefreshEnvelope 在无法得知新 token 过期时刻时必须清掉旧值（旧值描述的是旧 token）")
+
+	// 2) 四条路径必须走同一函数，且调用点不得残留逐份复制的写回
+	//    （workbuddy_client.go 是唯一实现，本身就是那行代码的归属地，不参与残留检查）。
 	for _, file := range []string{
 		"workbuddy_client.go",
 		"workbuddy_credits_service.go",
 		"workbuddy_gateway.go",
+		"workbuddy_token_refresher.go",
 	} {
 		src := mustReadServiceSource(t, file)
-		require.Contains(t, src, `else if exp := workbuddyJWTExpiry(env.Data.AccessToken); exp > 0 {`,
-			"%s 的 refresh 写回必须带 JWT exp 兜底（与刷新器/其它刷新路径同源）", file)
-		require.Contains(t, src, `delete(next, "expires_at")`,
-			"%s 在无法得知新 token 过期时刻时必须清掉旧值（旧值描述的是旧 token）", file)
+		require.Contains(t, src, "applyWorkbuddyRefreshEnvelope(next, env, time.Now())",
+			"%s 的 refresh 写回必须收敛到 applyWorkbuddyRefreshEnvelope", file)
+	}
+	for _, file := range []string{
+		"workbuddy_credits_service.go",
+		"workbuddy_gateway.go",
+		"workbuddy_token_refresher.go",
+	} {
+		src := mustReadServiceSource(t, file)
+		require.NotContains(t, src, `next["access_token"] = env.Data.AccessToken`,
+			"%s 残留了复制的写回逻辑（收敛被回退）", file)
 	}
 }
 

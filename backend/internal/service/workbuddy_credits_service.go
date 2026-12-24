@@ -517,38 +517,24 @@ func (s *WorkBuddyCreditsService) refreshWorkbuddyCreditsToken(ctx context.Conte
 		return fmt.Errorf("read workbuddy refresh response: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("workbuddy token refresh failed: HTTP %d: %s", resp.StatusCode, workbuddyTruncateForError(string(raw)))
+		var env workbuddyRefreshResponse
+		_ = json.Unmarshal(raw, &env)
+		return workbuddyRefreshFailureError(resp.StatusCode, raw, &env)
 	}
 	var env workbuddyRefreshResponse
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return fmt.Errorf("parse workbuddy refresh response: %w", err)
 	}
 	if env.Code != 0 {
-		return fmt.Errorf("workbuddy token refresh failed: code=%d msg=%s", env.Code, strings.TrimSpace(env.Msg))
+		return workbuddyRefreshFailureError(resp.StatusCode, raw, &env)
 	}
 	if strings.TrimSpace(env.Data.AccessToken) == "" {
 		return fmt.Errorf("workbuddy token refresh failed: no accessToken in response — re-login required")
 	}
+	// token 相关字段的写回优先级统一收敛在 applyWorkbuddyRefreshEnvelope（四条刷新
+	// 路径共用，含 refresh_expires_at 轮换寿命追踪）。
 	next := shallowCopyMap(account.Credentials)
-	next["access_token"] = env.Data.AccessToken
-	if rt := strings.TrimSpace(env.Data.RefreshToken); rt != "" {
-		next["refresh_token"] = rt
-	}
-	// expiresIn 优先（上游明文权威）；缺失/超量级时用**新 token 自身的 exp** 兜底，
-	// 二者都无则删掉旧值——旧 expires_at 描述的是旧 token，refresh 已经换掉了它。
-	// 本机探针实测：refresh 响应不带 expiresIn 时保留旧值会让 workbuddyTokenNeedsRefresh
-	// 返回 false（旧值 +40天 vs 新 token 真实 exp +2h），即「刚刷完就被认为不需刷」。
-	// 与 workbuddy_client.go / workbuddy_token_refresher.go 同源、同优先级。
-	if env.Data.ExpiresIn > 0 && time.Duration(env.Data.ExpiresIn)*time.Second < workbuddyRefreshExpiresInMax {
-		next["expires_at"] = time.Now().Add(time.Duration(env.Data.ExpiresIn) * time.Second).Unix()
-	} else if exp := workbuddyJWTExpiry(env.Data.AccessToken); exp > 0 {
-		next["expires_at"] = exp
-	} else {
-		delete(next, "expires_at")
-	}
-	if d := strings.TrimSpace(env.Data.Domain); d != "" {
-		next["domain"] = d
-	}
+	applyWorkbuddyRefreshEnvelope(next, env, time.Now())
 	account.Credentials = next
 	if err := persistAccountCredentials(ctx, s.accountRepo, account, account.Credentials); err != nil {
 		return fmt.Errorf("persist workbuddy credentials: %w", err)

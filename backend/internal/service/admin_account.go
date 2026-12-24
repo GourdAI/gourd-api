@@ -341,6 +341,21 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 			return nil, err
 		}
 	}
+	if input.Platform == PlatformDoubao {
+		if err := NormalizeDoubaoCredentials(input.Credentials); err != nil {
+			return nil, err
+		}
+	}
+	if input.Platform == PlatformJoycode {
+		if err := NormalizeJoycodeCredentials(input.Credentials); err != nil {
+			return nil, err
+		}
+	}
+	if input.Platform == PlatformDevEco {
+		if err := NormalizeDevEcoCredentials(input.Credentials); err != nil {
+			return nil, err
+		}
+	}
 	duplicate, err := buildAccountForCreate(input, accountExtra)
 	if err != nil {
 		return nil, err
@@ -550,6 +565,21 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 			return nil, err
 		}
 	}
+	if input.Platform == PlatformDoubao {
+		if err := NormalizeDoubaoCredentials(input.Credentials); err != nil {
+			return nil, err
+		}
+	}
+	if input.Platform == PlatformJoycode {
+		if err := NormalizeJoycodeCredentials(input.Credentials); err != nil {
+			return nil, err
+		}
+	}
+	if input.Platform == PlatformDevEco {
+		if err := NormalizeDevEcoCredentials(input.Credentials); err != nil {
+			return nil, err
+		}
+	}
 	// Never persist ephemeral SSO/password secrets after OAuth conversion.
 	input.Credentials = SanitizeStoredCredentials(input.Platform, input.Credentials)
 
@@ -691,6 +721,21 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		if account.Platform == PlatformTrae {
 			if err := NormalizeTraeCredentials(account.Credentials); err != nil {
+				return nil, err
+			}
+		}
+		if account.Platform == PlatformDoubao {
+			if err := NormalizeDoubaoCredentials(account.Credentials); err != nil {
+				return nil, err
+			}
+		}
+		if account.Platform == PlatformJoycode {
+			if err := NormalizeJoycodeCredentials(account.Credentials); err != nil {
+				return nil, err
+			}
+		}
+		if account.Platform == PlatformDevEco {
+			if err := NormalizeDevEcoCredentials(account.Credentials); err != nil {
 				return nil, err
 			}
 		}
@@ -1122,7 +1167,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if err := NormalizeOpenCodeGoProtocolRulesCredentials(input.Credentials); err != nil {
 		return nil, err
 	}
-	// 批量路径平台混合：仅当凭据携带 workbuddy/qoder/trae 专属键时归一化校验（函数自身对
+	// 批量路径平台混合：仅当凭据携带 workbuddy/qoder/trae/joycode/deveco 专属键时归一化校验（函数自身对
 	// 无对应平台键的凭据为 no-op）。
 	if err := NormalizeWorkbuddyCredentials(input.Credentials); err != nil {
 		return nil, err
@@ -1131,6 +1176,12 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, err
 	}
 	if err := NormalizeTraeCredentials(input.Credentials); err != nil {
+		return nil, err
+	}
+	if err := NormalizeJoycodeCredentials(input.Credentials); err != nil {
+		return nil, err
+	}
+	if err := NormalizeDevEcoCredentials(input.Credentials); err != nil {
 		return nil, err
 	}
 	// Bulk may mix platforms; always drop ephemeral SSO/password keys (cookie

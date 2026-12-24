@@ -110,6 +110,14 @@ func (r *workbuddyTokenRefresher) NeedsRefresh(account *Account, refreshWindow t
 	if strings.TrimSpace(creds.RefreshToken) == "" {
 		return false
 	}
+	// refresh_token 寿命驱动的强制轮换（2026-12-21 批量 401 事件）：距 refresh_token
+	// 到期不足 workbuddyRefreshRotationWindow 时，即便 access_token 还很新鲜也要换票 ——
+	// 与请求路径的 workbuddyTokenNeedsRefresh 同一判据（下方复用），避免「后台认为不用刷、
+	// 请求路径认为要刷」的口径裂缝。放在 access_token 判空之前：无票且有 refresh_token
+	// 本来就必须刷。
+	if creds.RefreshExpiresAt > 0 && time.Now().Add(workbuddyRefreshRotationWindow).Unix() >= creds.RefreshExpiresAt {
+		return true
+	}
 	if strings.TrimSpace(creds.AccessToken) == "" {
 		return true
 	}
@@ -149,7 +157,9 @@ func (r *workbuddyTokenRefresher) Refresh(ctx context.Context, account *Account)
 
 	reqCtx, cancel := context.WithTimeout(ctx, workbuddyRefreshTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, nil)
+	// 【2026-12-23 真机对齐】请求体恒为 `{}`（与请求路径 refreshWorkbuddyToken 同口径）：
+	// 5.9.3 真机 refresh 请求体是 2 字节 `{}`，空 body（Content-Length: 0）是可判别形态。
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, strings.NewReader("{}"))
 	if err != nil {
 		return nil, fmt.Errorf("build workbuddy refresh request: %w", err)
 	}
@@ -170,38 +180,26 @@ func (r *workbuddyTokenRefresher) Refresh(ctx context.Context, account *Account)
 		return nil, fmt.Errorf("read workbuddy refresh response: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("workbuddy token refresh failed: HTTP %d: %s",
-			resp.StatusCode, workbuddyTruncateForError(string(raw)))
+		var env workbuddyRefreshResponse
+		_ = json.Unmarshal(raw, &env)
+		return nil, workbuddyRefreshFailureError(resp.StatusCode, raw, &env)
 	}
 	var env workbuddyRefreshResponse
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("parse workbuddy refresh response: %w", err)
 	}
 	if env.Code != 0 {
-		return nil, fmt.Errorf("workbuddy token refresh failed: code=%d msg=%s",
-			env.Code, strings.TrimSpace(env.Msg))
+		return nil, workbuddyRefreshFailureError(resp.StatusCode, raw, &env)
 	}
 	if strings.TrimSpace(env.Data.AccessToken) == "" {
 		return nil, fmt.Errorf("workbuddy token refresh failed: no accessToken in response — re-login required")
 	}
 
-	// 保留全部旧字段（model_mapping / realm / uid / enterprise_id 等），只覆盖 token 相关键。
+	// 保留全部旧字段（model_mapping / realm / uid / enterprise_id 等），只覆盖 token
+	// 相关键。写回优先级（expiresIn/JWT exp 兜底、refresh_expires_at 轮换寿命）统一
+	// 收敛在 applyWorkbuddyRefreshEnvelope，与网关/账号测试/积分路径同源。
 	next := shallowCopyMap(account.Credentials)
-	next["access_token"] = env.Data.AccessToken
-	if rt := strings.TrimSpace(env.Data.RefreshToken); rt != "" {
-		next["refresh_token"] = rt
-	}
-	// expiresIn 优先（上游明文）；缺失或超量级（脏数据）时从新 token 的 exp 声明兜底。
-	// 这一点比旧实现更稳：旧实现只在 expiresIn 有效时才写 expires_at，否则留空，
-	// 而「留空」正是本次 401 事件的起点（空 expires_at ⇒ 永不预刷新）。
-	if env.Data.ExpiresIn > 0 && time.Duration(env.Data.ExpiresIn)*time.Second < workbuddyRefreshExpiresInMax {
-		next["expires_at"] = time.Now().Add(time.Duration(env.Data.ExpiresIn) * time.Second).Unix()
-	} else if exp := workbuddyJWTExpiry(env.Data.AccessToken); exp > 0 {
-		next["expires_at"] = exp
-	}
-	if d := strings.TrimSpace(env.Data.Domain); d != "" {
-		next["domain"] = d
-	}
+	applyWorkbuddyRefreshEnvelope(next, env, time.Now())
 	// uid 缺失时用新 token 的 sub 自证（与读路径的兜底同口径）。
 	if strings.TrimSpace(workbuddyCredentialValueString(next["uid"])) == "" {
 		if sub := workbuddyJWTSubject(env.Data.AccessToken); sub != "" {

@@ -17,6 +17,7 @@ describe('签到长耗时超时覆盖', () => {
   let checkinTraeAccount: (id: number) => Promise<unknown>
   let checkinQoderAccount: (id: number) => Promise<unknown>
   let checkinWorkBuddyAccount: (id: number) => Promise<unknown>
+  let checkinDoubaoAccount: (id: number) => Promise<unknown>
   let captured: InternalAxiosRequestConfig | undefined
 
   /** 回显适配器：记录最终合并后的请求 config，并返回标准成功包。 */
@@ -46,6 +47,7 @@ describe('签到长耗时超时覆盖', () => {
     checkinTraeAccount = (await import('@/api/admin/trae')).checkinTraeAccount
     checkinQoderAccount = (await import('@/api/admin/qoder')).checkinQoderAccount
     checkinWorkBuddyAccount = (await import('@/api/admin/workbuddy')).checkinWorkBuddyAccount
+    checkinDoubaoAccount = (await import('@/api/admin/doubao')).checkinDoubaoAccount
   })
 
   afterEach(() => {
@@ -75,6 +77,13 @@ describe('签到长耗时超时覆盖', () => {
     installEchoAdapter()
     await checkinWorkBuddyAccount(7)
     expect(captured?.url).toBe('/admin/workbuddy/accounts/7/checkin')
+    expect(captured?.timeout).toBe(longTimeout)
+  })
+
+  it('doubao 签到覆盖全局 30s 超时', async () => {
+    installEchoAdapter()
+    await checkinDoubaoAccount(88)
+    expect(captured?.url).toBe('/admin/doubao/accounts/88/checkin')
     expect(captured?.timeout).toBe(longTimeout)
   })
 

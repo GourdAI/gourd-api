@@ -11,6 +11,21 @@ var SensitiveCredentialKeys = []string{
 	"device_private_key",
 	// API Key 类
 	"api_key", "session_key", "cookie",
+	// JoyCode 客户端登录态（等同密码，凭据即 ptKey 快照，绝不可回显）。
+	// 归一后 ptKey / pt_key / PT-KEY 收敛为同一键，编辑弹窗改用 has_ptKey 状态位。
+	"ptKey",
+	// DevEco 登录态：jwtToken 是 30 天长期票（等同密码，绝不可回显）；
+	// accessToken/refreshToken 虽为短票也一并脱敏（归一后 camelCase/snake_case 同键）。
+	"jwtToken",
+	"accessToken", "refreshToken",
+	// 豆包工作扫码登录会话 cookie 的拆分字段（绝不可回显）。
+	// 注意：不要列 "sessionid" —— 审计脱敏的键名归一化会把它与运行态
+	// "session_id" 撞成同一个 key，导致可追责 ID 被误擦除；完整会话
+	// 已由 "cookie" 覆盖，无需再列该拆分键。
+	// 同理不要列设备指纹 device_id/web_id/tea_uuid：它们会被归一化成
+	// deviceid/webid/teauuid，误伤 Trae 的 device_id（既有契约是非敏感），
+	// 且这些字段不是会话凭据本身。豆包的会话核心已由上面的 "cookie" 覆盖。
+	"sid_tt", "sid_guard", "passport_csrf_token", "ttwid",
 	// Grok Web SSO / password (must never persist or echo after Build OAuth)
 	"password", "sso_token", "sso", "sso-rw", "clearTextPassword",
 	// 云服务凭据
@@ -62,7 +77,21 @@ func IsSensitiveCredentialKey(key string) bool {
 var sensitiveKeyByNormalized = func() map[string]string {
 	m := make(map[string]string, len(SensitiveCredentialKeys))
 	for _, k := range SensitiveCredentialKeys {
-		m[normalizeCredentialKey(k)] = k
+		norm := normalizeCredentialKey(k)
+		// 规范名优先保留 snake_case（前端既有契约用 has_access_token / has_refresh_token）。
+		// 清单里后加入的 camelCase 别名（accessToken/refreshToken，为 deveco 脱敏）归一后
+		// 与 snake_case 同键，不能覆盖前面的规范名，否则 has_access_token 状态位消失，
+		// 既有平台的编辑面板会误判凭据未配置。
+		if existing, ok := m[norm]; ok && !strings.Contains(existing, "_") && strings.Contains(k, "_") {
+			// 已存的规范名是 camelCase，当前项是 snake_case 写法 → 用 snake_case 覆盖（前端既有契约）。
+			m[norm] = k
+			continue
+		}
+		if _, ok := m[norm]; ok {
+			// 其余情况（已有 snake_case 或两者都 camelCase）保留先写入的规范名。
+			continue
+		}
+		m[norm] = k
 	}
 	return m
 }()

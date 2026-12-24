@@ -469,6 +469,19 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			shouldDisable = true
 			break
 		}
+		// WorkBuddy: 12153 refresh token revoked —— refresh_token 已被上游撤销，
+		// 下方 session 自愈分支的「临时冷却等自动恢复」对它是错误处置（票已死，冷却结束
+		// 还会再撞）。与 OpenAI token_revoked 同语义直接标 error，需人工重登
+		// （2026-12-21 批量 401 事件）。判据：401 响应体顶层 code==12153。
+		if authAccount.IsWorkbuddy() && gjson.GetBytes(responseBody, "code").Int() == workbuddyCodeRefreshTokenRevoked {
+			msg := "WorkBuddy 401: refresh token revoked by upstream (code 12153), re-login required"
+			if upstreamMsg != "" {
+				msg += ": " + upstreamMsg
+			}
+			s.handleAuthError(ctx, authAccount, msg)
+			shouldDisable = true
+			break
+		}
 		// OAuth 账号在 401 错误时临时不可调度（给 token 刷新窗口）；非 OAuth 账号保持原有 SetError 行为。
 		//
 		// 【WorkBuddy 例外（2026-10-24 全量 401 事件）】WorkBuddy 是 apikey 类型却持有

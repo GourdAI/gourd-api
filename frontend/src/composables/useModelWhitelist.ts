@@ -234,7 +234,7 @@ const minimaxModels = [
  * 全部仍到此集合。早期出现过三处各自硬编码同一组平台名的情况，一旦新增固定协议
  * 平台就会只改其中一处而静默失效。
  */
-export const DYNAMIC_CATALOG_PLATFORMS = new Set(['workbuddy', 'qoder', 'trae'])
+export const DYNAMIC_CATALOG_PLATFORMS = new Set(['workbuddy', 'qoder', 'trae', 'joycode', 'deveco'])
 
 // OpenCode Go（聚合网关目录，模型为上游转发标识）
 const opencodeGoModels = [
@@ -496,7 +496,9 @@ export function getModelsByPlatform(platform: string): string[] {
     // 这三家恒返回 []，因此 fillRelated 的静态那一路对它们没有贡献，只能靠接口目录。
     case 'workbuddy':
     case 'qoder':
-    case 'trae': return []
+    case 'trae':
+    case 'joycode':
+    case 'deveco': return []
     case 'doubao': return doubaoModels
     case 'minimax': return minimaxModels
     case 'baidu': return baiduModels

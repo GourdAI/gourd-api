@@ -429,6 +429,10 @@ func traeUpstreamHint(code string) string {
 	if strings.TrimSpace(code) == traeModelUnavailableCode {
 		return traeModelUnavailableHint
 	}
+	switch strings.TrimSpace(code) {
+	case "4011", "4021":
+		return " | hint: daily free-tier AI chat quota exhausted upstream (official 4011/4021 = try again tomorrow); account is healthy, re-login will NOT help"
+	}
 	return ""
 }
 

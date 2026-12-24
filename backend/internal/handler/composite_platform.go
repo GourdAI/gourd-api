@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"strings"
 
@@ -123,7 +125,23 @@ func stampOpenAIRequestedReasoningEffort(result *service.OpenAIForwardResult, c 
 	if c == nil || c.Request == nil {
 		return
 	}
-	result.RequestedReasoningEffort = service.RequestedReasoningEffortFromContext(c.Request.Context())
+	// 兜底：部分 OpenAI 兼容入口（如 /openai/v1/chat/completions 的渠道映射分支）
+	// 不经过 bindRequestedReasoningEffort，context 里没有绑定值时，直接从请求体
+	// 提取客户端显式请求的 effort，避免 usage_log 把模型族归一化（max→xhigh）
+	// 误记成「客户端请求被降级」。
+	if stamped := service.RequestedReasoningEffortFromContext(c.Request.Context()); stamped != nil {
+		result.RequestedReasoningEffort = stamped
+		return
+	}
+	if c.Request != nil && c.Request.Body != nil {
+		if body, readErr := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20)); readErr == nil {
+			// 读完必须回填，否则下游 Forward 读不到请求体。
+			c.Request.Body = io.NopCloser(bytes.NewReader(body))
+			if effort := service.CanonicalRequestedReasoningEffort(body, strings.TrimSpace(gjson.GetBytes(body, "model").String())); effort != nil {
+				result.RequestedReasoningEffort = effort
+			}
+		}
+	}
 }
 
 func stampForwardRequestedReasoningEffort(result *service.ForwardResult, requested *string) {

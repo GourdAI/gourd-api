@@ -1414,6 +1414,15 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		}
 	}
 
+	// JoyCode 目录型号（"-agent" 后缀命名线，如 GLM-5.3-agent）闭集归一后按
+	// 对应家族价卡取价。闭集外不猜测（维持 nil，fail-closed），目录变化时由
+	// joycodePricingAliasCatalog 显式补卡。
+	if key, ok := normalizeJoycodeModelPricingKey(modelLower); ok {
+		if pricing, ok := s.fallbackPrices[key]; ok {
+			return pricing
+		}
+	}
+
 	return nil
 }
 

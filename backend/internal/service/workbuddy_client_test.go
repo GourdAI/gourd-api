@@ -174,15 +174,16 @@ func TestSendWorkbuddyUpstreamRequestStreamingPathAndHeaders(t *testing.T) {
 
 	reqs, _ := upstream.snapshot()
 	require.Len(t, reqs, 1)
-	require.Equal(t, "application/json, text/event-stream", reqs[0].Header.Get("Accept"))
-	require.Equal(t, "https://www.codebuddy.cn", reqs[0].Header.Get("Origin"))
+	require.Equal(t, "application/json", reqs[0].Header.Get("Accept"))
+	// 【2026-12-23 真机对齐】RPC/chat 出站不发 Origin（桌面端 node fetch 无浏览器语义）。
+	require.Empty(t, reqs[0].Header.Get("Origin"))
 	require.True(t, workbuddyValidTraceID(reqs[0].Header.Get("X-Conversation-Request-ID")))
 	require.NotEmpty(t, reqs[0].Header.Get("X-Conversation-Message-ID"), "三件套必发（渠道闸判据）")
 	require.NotEmpty(t, reqs[0].Header.Get("X-Conversation-ID"), "三件套必发（渠道闸判据）")
-	// X-Request-ID 属身份声明，默认关（修复前每请求必发，与 Message-ID 同值）。
-	// 开启 usage_identity 后的同值关系由 TestWorkbuddyChatHeadersUsageIdentityOn 覆盖。
-	require.Empty(t, reqs[0].Header.Get("X-Request-ID"),
-		"默认不发 X-Request-ID（usage_identity 未开）")
+	// 【2026-12-23 真机对齐】X-Request-ID 是 RPC 层恒发头（真机全链路必带），
+	// 不再受 usage_identity 开关控制；开启后的同值关系由
+	// TestWorkbuddyChatHeadersUsageIdentityOn 覆盖。
+	require.Len(t, reqs[0].Header.Get("X-Request-ID"), 32, "X-Request-ID 为 RPC 层恒发头")
 	require.Equal(t, 0, repo.calls(), "无刷新场景不写凭据")
 }
 
@@ -200,7 +201,7 @@ func TestSendWorkbuddyUpstreamRequest401RefreshRetry(t *testing.T) {
 			refreshHits++
 			mu.Unlock()
 			require.Equal(t, "rt-1", r.Header.Get("X-Refresh-Token"))
-			require.Equal(t, "workbuddy", r.Header.Get("X-Auth-Refresh-Source"))
+			require.Equal(t, "plugin", r.Header.Get("X-Auth-Refresh-Source"))
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"code":0,"msg":"","data":{"accessToken":"tok-2","refreshToken":"rt-2","expiresIn":3600,"domain":"copilot.tencent.com"}}`)
 		case workbuddyChatPath:
@@ -411,9 +412,10 @@ func TestRefreshWorkbuddyTokenWritesBack(t *testing.T) {
 	require.Equal(t, "rt-9", repo.lastCredentials["refresh_token"])
 
 	require.Equal(t, "rt-old", gotHeaders.Get("X-Refresh-Token"))
-	require.Equal(t, "workbuddy", gotHeaders.Get("X-Auth-Refresh-Source"))
+	require.Equal(t, "plugin", gotHeaders.Get("X-Auth-Refresh-Source"))
 	require.Equal(t, workbuddyUAFor("global"), gotHeaders.Get("User-Agent"))
-	require.Equal(t, "1", gotHeaders.Get("X-CodeBuddy-Request"))
+	// 【2026-12-23 真机对齐】refresh 真机不发 x-codebuddy-request（仅 chat 携带）。
+	require.Empty(t, gotHeaders.Get("X-CodeBuddy-Request"))
 }
 
 func TestRefreshWorkbuddyTokenErrorCode(t *testing.T) {
@@ -501,4 +503,29 @@ func TestSendWorkbuddyUpstreamRequestTransportError(t *testing.T) {
 	c := newWorkbuddyTestGinContext()
 	_, err := svc.sendWorkbuddyUpstreamRequest(context.Background(), c, account, []byte(`{"model":"glm-5.3"}`), true)
 	require.Error(t, err)
+}
+
+// TestRefreshWorkbuddyTokenRequestBodyIsJSON 断言 refresh 请求体恒为 2 字节 `{}`
+// （真机 5.9.3 抓包 Content-Length: 2，空 body 是可判别形态；
+// workbuddy2api-panel doRefresh 同款修正）。
+func TestRefreshWorkbuddyTokenRequestBodyIsJSON(t *testing.T) {
+	t.Parallel()
+	var gotBody string
+	var gotCT string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		gotCT = r.Header.Get("Content-Type")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"data":{"accessToken":"tok-2","refreshToken":"rt-2","expiresIn":3600}}`)
+	}))
+	defer server.Close()
+
+	upstream := &workbuddyTestUpstream{client: server.Client()}
+	svc := newWorkbuddyTestService(upstream, &workbuddyTestAccountRepo{})
+	account := workbuddyTestAccount(709, server.URL, map[string]any{"access_token": "tok-1", "refresh_token": "rt-709"})
+
+	require.NoError(t, svc.refreshWorkbuddyToken(context.Background(), account))
+	require.Equal(t, "{}", gotBody, "refresh 请求体恒为 {}（真机 Content-Length: 2）")
+	require.Equal(t, "application/json", gotCT)
 }

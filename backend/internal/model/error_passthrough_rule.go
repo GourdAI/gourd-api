@@ -49,6 +49,8 @@ const (
 	PlatformWorkbuddy   = domain.PlatformWorkbuddy
 	PlatformQoder       = domain.PlatformQoder
 	PlatformTrae        = domain.PlatformTrae
+	PlatformJoycode     = domain.PlatformJoycode
+	PlatformDevEco      = domain.PlatformDevEco
 )
 
 // AllPlatforms 返回所有支持的平台列表
@@ -67,6 +69,8 @@ func AllPlatforms() []string {
 		PlatformWorkbuddy,
 		PlatformQoder,
 		PlatformTrae,
+		PlatformJoycode,
+		PlatformDevEco,
 	}
 }
 

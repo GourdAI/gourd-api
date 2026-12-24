@@ -49,9 +49,32 @@ const (
 	// workbuddyRefreshTimeout 单次 refresh 网络调用的总时长上限。
 	workbuddyRefreshTimeout = 30 * time.Second
 
-	// workbuddyRefreshExpiresInMax refresh 响应 expiresIn 的量级上限（10 年，纯防御值：
-	// 超限视为上游脏数据，不写 expires_at，防止 NeedsRefresh 永假导致 token 永不刷新）。
+	// workbuddyRefreshExpiresInMax refresh 响应 expiresIn/refreshExpiresIn 的量级上限
+	// （10 年，纯防御值：超限视为上游脏数据，不落库，防止 NeedsRefresh 永假导致 token 永不刷新）。
 	workbuddyRefreshExpiresInMax = 10 * 365 * 24 * time.Hour
+
+	// workbuddyRefreshRotationWindow 后台强制轮换窗口：距 refresh_token 寿命终点不足
+	// 该时长时，即便 access_token 还很新鲜也要主动换票一次。
+	//
+	// 【为什么必须有这个窗口（2026-12-21 批量 401 事件）】上游对 refresh_token 有独立
+	// 寿命（实测 refreshExpiresIn≈29 天），且「长期不用/同账号他处重登」都会导致被上游
+	// 撤销（12153 refresh token revoked）。旧实现只按 access_token 的 expires_at 判刷新：
+	// 45 天寿命的 access_token 剩余 11 天时窗口才打开，而 refresh_token 可能只剩几天，
+	// 且无流量账号根本没人触发预刷新 —— 直到某天第一次去续，才发现票已被撤销，只能重登。
+	// 有了这个窗口：只要后台刷新周期还在跑，refresh_token 会在寿命终点前被主动轮换，
+	// 轮换同时把 access_token 续新 45 天，两个寿命被锁在同一节奏上。
+	//
+	// 取 24h 与 workbuddyTokenRefreshSkewMax 同量级：足够在正常刷新周期（分钟级）里
+	// 命中多次，又不至于让刚轮换完的票立刻又满足条件（轮换后 refreshExpiresAt 推后
+	// 约 29 天，远超本窗口）。
+	workbuddyRefreshRotationWindow = 24 * time.Hour
+
+	// workbuddyRefreshExpiresInDefault 上游未下发 refreshExpiresIn 时，对 refresh_token
+	// 寿命的保守估算（21 天 < 实测 CN 值≈29 天）：宁可比真实寿命早换票，不可晚 ——
+	// 晚换的代价是 12153 revoked 后只能人工重登。仅用于「上游确认轮换了 refresh_token
+	// 但没告诉寿命」的场景；存量账号（从未轮换过、也没有 refreshExpiresIn 样本）不落
+	// 该字段，维持「未知」语义，由 revoked 哨兵兜底标 error。
+	workbuddyRefreshExpiresInDefault = 21 * 24 * time.Hour
 
 	// workbuddyUpstreamErrorBodyLimit 上游错误体读取上限（错误透传只需摘要）。
 	workbuddyUpstreamErrorBodyLimit int64 = 1 << 20
@@ -118,6 +141,8 @@ func workbuddyCredentialLifetime(creds WorkbuddyCredentials) time.Duration {
 
 // workbuddyTokenNeedsRefresh 报告凭据是否需要刷新：
 //   - access_token 为空 → 必须刷新；
+//   - refreshExpiresAt 为正且距过期不足 workbuddyRefreshRotationWindow → 必须刷新
+//     （refresh_token 自身寿命驱动的强制轮换，见常量注释的 2026-12-21 事件）；
 //   - expires_at 缺失/非正 → 不主动刷新（无过期信息时避免把有效 token 刷掉）；
 //     （补充：读取路径已用 JWT exp 兜底，因此这里只在 token 根本不是 JWT 时才走到，
 //     见 workbuddy_jwt.go）
@@ -126,10 +151,75 @@ func workbuddyTokenNeedsRefresh(creds WorkbuddyCredentials, now time.Time) bool 
 	if strings.TrimSpace(creds.AccessToken) == "" {
 		return true
 	}
+	if creds.RefreshExpiresAt > 0 && now.Add(workbuddyRefreshRotationWindow).Unix() >= creds.RefreshExpiresAt {
+		return true
+	}
 	if creds.ExpiresAt <= 0 {
 		return false
 	}
 	return now.Add(workbuddyEffectiveRefreshSkew(creds)).Unix() >= creds.ExpiresAt
+}
+
+// workbuddyRefreshFailureError 把 refresh 端点的拒绝响应（HTTP >=400 或 200 + 业务码）
+// 归一为错误。12153（refresh token revoked）额外包上哨兵 errWorkbuddyRefreshTokenRevoked，
+// 让后台刷新链把它识别为不可自愈（isNonRetryableRefreshError），直接标 error + 告警，
+// 而不是对已死的票反复重试（2026-12-21 批量 401 事件）。
+// 四条刷新路径共用，判定口径一致。
+func workbuddyRefreshFailureError(statusCode int, raw []byte, env *workbuddyRefreshResponse) error {
+	if env != nil {
+		if env.Code == workbuddyCodeRefreshTokenRevoked {
+			return fmt.Errorf("workbuddy token refresh failed: code=%d msg=%s: %w",
+				env.Code, strings.TrimSpace(env.Msg), errWorkbuddyRefreshTokenRevoked)
+		}
+		if env.Code != 0 {
+			return fmt.Errorf("workbuddy token refresh failed: code=%d msg=%s",
+				env.Code, strings.TrimSpace(env.Msg))
+		}
+	}
+	return fmt.Errorf("workbuddy token refresh failed: HTTP %d: %s",
+		statusCode, workbuddyTruncateForError(string(raw)))
+}
+
+// applyWorkbuddyRefreshEnvelope 把一次 refresh 响应的 token 相关字段写进新凭据 map
+// （调用方先 shallowCopyMap 旧凭据，保留 model_mapping / realm / uid 等无关字段）。
+//
+// 【为什么收敛成单一函数】网关 / 后台刷新器 / 账号测试 / 积分签到四条刷新路径
+// 历史上各自复制了一份写回逻辑，已经出现过 expires_at 兜底口径互相漂移的问题
+// （见各调用点注释）。refreshExpiresIn → refresh_expires_at 是第五份要同步的语义，
+// 再复制就是第五次漂移机会 —— 统一从这里走。
+//
+// 写回优先级（与 2026-10-25 实测教训一致）：
+//   - expires_at：expiresIn（上游明文）优先 → 新 token 的 JWT exp 兜底 → 都无则删旧值
+//     （旧值描述的是已被换掉的旧 token，留着会让「刚刷完就被认为不需刷」）；
+//   - refresh_token：仅在新值非空时覆盖（上游轮换语义）；
+//   - refresh_expires_at：refreshExpiresIn 优先 → 上游未下发时按「轮换时刻 + 默认寿命」
+//     估算（见 workbuddyRefreshExpiresInDefault），保证强制轮换窗口对存量账号也能生效。
+func applyWorkbuddyRefreshEnvelope(next map[string]any, env workbuddyRefreshResponse, now time.Time) {
+	next["access_token"] = env.Data.AccessToken
+	if rt := strings.TrimSpace(env.Data.RefreshToken); rt != "" {
+		next["refresh_token"] = rt
+	}
+	if env.Data.ExpiresIn > 0 && time.Duration(env.Data.ExpiresIn)*time.Second < workbuddyRefreshExpiresInMax {
+		next["expires_at"] = now.Add(time.Duration(env.Data.ExpiresIn) * time.Second).Unix()
+	} else if exp := workbuddyJWTExpiry(env.Data.AccessToken); exp > 0 {
+		next["expires_at"] = exp
+	} else {
+		delete(next, "expires_at")
+	}
+	// refresh_expires_at：refresh_token 自身的到期时刻（epoch 秒）。上游明文
+	// refreshExpiresIn 优先；上游轮换了 refresh_token 但没给寿命时，按默认寿命从
+	// 「本次轮换时刻」估算 —— refresh_token 只会在轮换时换票，所以「刚轮换完 +
+	// 默认寿命」就是当前这张票的最优估计。上游没轮换（未下发新 refreshToken）且
+	// 没给寿命时不落该字段，维持「未知」语义。超量级（脏数据）不落。
+	rotatedRefreshToken := strings.TrimSpace(env.Data.RefreshToken) != ""
+	if env.Data.RefreshExpiresIn > 0 && time.Duration(env.Data.RefreshExpiresIn)*time.Second < workbuddyRefreshExpiresInMax {
+		next["refresh_expires_at"] = now.Add(time.Duration(env.Data.RefreshExpiresIn) * time.Second).Unix()
+	} else if rotatedRefreshToken {
+		next["refresh_expires_at"] = now.Add(workbuddyRefreshExpiresInDefault).Unix()
+	}
+	if d := strings.TrimSpace(env.Data.Domain); d != "" {
+		next["domain"] = d
+	}
 }
 
 // sendWorkbuddyUpstreamRequest 构建并发送 WorkBuddy chat 上游请求。
@@ -217,6 +307,25 @@ func (s *OpenAIGatewayService) sendWorkbuddyUpstreamRequest(ctx context.Context,
 		if resp.StatusCode == http.StatusUnauthorized && strings.TrimSpace(creds.RefreshToken) != "" {
 			// 401：刷新一次 token 后重建请求重试一次。
 			if refreshErr := s.refreshWorkbuddyToken(ctx, account); refreshErr != nil {
+				// 刷新失败分两种处置：
+				//  - refresh_token 已被上游撤销（12153 哨兵）：票已死、不可自愈，必须直接
+				//    标 error + 告警停调度，不能只 Warn 后把 401 原样透传——否则上层 ratelimit
+				//    拿到的是 openresty 的 HTML 401 页（顶层无 JSON code），12153 判据落空，
+				//    账号落到「临时冷却等自愈」分支，冷却结束又撞同一张死票，形成盲打循环
+				//    （2026-12-22 账号 46/47 从 13:13 盲打到 18:19 的直接原因）。
+				//  - 其它刷新失败（网络抖动 / 上游 5xx）：保持原样透传 401，交由上层按临时错误处理。
+				if isWorkbuddyRefreshTokenRevokedError(refreshErr) {
+					logger.L().Error("workbuddy refresh token revoked, marking account error",
+						zap.Int64("account_id", account.ID), zap.Error(refreshErr))
+					if s.rateLimitService != nil {
+						s.rateLimitService.handleAuthError(ctx, account,
+							"WorkBuddy 401: refresh token revoked by upstream (code 12153), re-login required")
+					} else if s.accountRepo != nil {
+						_ = s.accountRepo.SetError(ctx, account.ID,
+							"WorkBuddy 401: refresh token revoked by upstream (code 12153), re-login required")
+					}
+					return resp, nil
+				}
 				logger.L().Warn("workbuddy 401 retry token refresh failed",
 					zap.Int64("account_id", account.ID), zap.Error(refreshErr))
 				return resp, nil
@@ -311,15 +420,20 @@ func workbuddyReadAndRewindBody(resp *http.Response) []byte {
 }
 
 // workbuddyRefreshResponse refresh 接口的响应信封：
-// {code, msg, data:{accessToken, refreshToken, expiresIn, domain}}。
+// {code, msg, data:{accessToken, refreshToken, expiresIn, refreshExpiresIn, domain}}。
+//
+// refreshExpiresIn（refresh_token 自身剩余寿命，秒）是 2026-12-21 批量 401 事件的
+// 关键缺口：旧信封只解析 expiresIn，refresh_token 的寿命完全不可见，无法在它被上游
+// 撤销/过期前主动轮换（见 workbuddyRefreshRotationWindow 注释）。
 type workbuddyRefreshResponse struct {
 	Code int    `json:"code"`
 	Msg  string `json:"msg"`
 	Data struct {
-		AccessToken  string `json:"accessToken"`
-		RefreshToken string `json:"refreshToken"`
-		ExpiresIn    int64  `json:"expiresIn"`
-		Domain       string `json:"domain"`
+		AccessToken      string `json:"accessToken"`
+		RefreshToken     string `json:"refreshToken"`
+		ExpiresIn        int64  `json:"expiresIn"`
+		RefreshExpiresIn int64  `json:"refreshExpiresIn"`
+		Domain           string `json:"domain"`
 	} `json:"data"`
 }
 
@@ -362,7 +476,10 @@ func (s *OpenAIGatewayService) refreshWorkbuddyToken(ctx context.Context, accoun
 
 	reqCtx, cancel := context.WithTimeout(ctx, workbuddyRefreshTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, nil)
+	// 【2026-12-23 真机对齐】请求体恒为 `{}`：5.9.3 真机 refresh 请求体是 2 字节 `{}`
+	// （Content-Length: 2），不是空 body。旧实现 nil reader → Content-Length: 0，
+	// 与客户端不同（workbuddy2api-panel doRefresh 同款修正）。
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, strings.NewReader("{}"))
 	if err != nil {
 		return fmt.Errorf("build workbuddy refresh request: %w", err)
 	}
@@ -382,45 +499,25 @@ func (s *OpenAIGatewayService) refreshWorkbuddyToken(ctx context.Context, accoun
 		return fmt.Errorf("read workbuddy refresh response: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("workbuddy token refresh failed: HTTP %d: %s", resp.StatusCode, workbuddyTruncateForError(string(raw)))
+		var env workbuddyRefreshResponse
+		_ = json.Unmarshal(raw, &env)
+		return workbuddyRefreshFailureError(resp.StatusCode, raw, &env)
 	}
 	var env workbuddyRefreshResponse
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return fmt.Errorf("parse workbuddy refresh response: %w", err)
 	}
 	if env.Code != 0 {
-		return fmt.Errorf("workbuddy token refresh failed: code=%d msg=%s", env.Code, strings.TrimSpace(env.Msg))
+		return workbuddyRefreshFailureError(resp.StatusCode, raw, &env)
 	}
 	if strings.TrimSpace(env.Data.AccessToken) == "" {
 		return fmt.Errorf("workbuddy token refresh failed: no accessToken in response — re-login required")
 	}
 	// 写回：先更新内存凭据（请求路径立即可用），再持久化到账号库。
+	// token 相关字段的写回优先级统一收敛在 applyWorkbuddyRefreshEnvelope（四条刷新
+	// 路径共用），此处不再各自复制。
 	next := shallowCopyMap(account.Credentials)
-	next["access_token"] = env.Data.AccessToken
-	if rt := strings.TrimSpace(env.Data.RefreshToken); rt != "" {
-		next["refresh_token"] = rt
-	}
-	// preserveExpiry：响应缺 expiresIn 或超量级（脏数据）时，用**新 token 自身的 exp** 兜底。
-	//
-	// 只 preserve 旧值是不够的：旧值对应的是旧 token，而 refresh 已经把它换掉了。
-	// 本机探针实测（v2026-10-25）：refresh 响应不带 expiresIn 时，旧 expires_at（+40天）
-	// 被原样保留，而新 token 的真实 exp 只有 +2h ⇒ workbuddyTokenNeedsRefresh 返回 false，
-	// 即「刚刷完就又认为不需刷」，直到旧值到期才会再次预刷新——但新 token 那时早已过期。
-	// 更糟的是旧值比真实 exp 靠后的场景：系统会一直到旧值临近才预刷新，等于把预刷新窗口
-	// 白白算错了一整段。所以两边都没有时，宁可把旧值**清掉**（置 0 = 未知语义，
-	// workbuddyTokenNeedsRefresh 对 ExpiresAt<=0 不主动刷新），也不能留一个对应旧 token 的值。
-	// 与后台刷新器 workbuddy_token_refresher.go 同源、同优先级。
-	if env.Data.ExpiresIn > 0 && time.Duration(env.Data.ExpiresIn)*time.Second < workbuddyRefreshExpiresInMax {
-		next["expires_at"] = time.Now().Add(time.Duration(env.Data.ExpiresIn) * time.Second).Unix()
-	} else if exp := workbuddyJWTExpiry(env.Data.AccessToken); exp > 0 {
-		next["expires_at"] = exp
-	} else {
-		// 无法得知新 token 的到期时刻：删掉旧值，避免用旧 token 的过期时刻判定新 token。
-		delete(next, "expires_at")
-	}
-	if d := strings.TrimSpace(env.Data.Domain); d != "" {
-		next["domain"] = d
-	}
+	applyWorkbuddyRefreshEnvelope(next, env, time.Now())
 	account.Credentials = next
 	if err := persistAccountCredentials(ctx, s.accountRepo, account, account.Credentials); err != nil {
 		return fmt.Errorf("persist workbuddy credentials: %w", err)

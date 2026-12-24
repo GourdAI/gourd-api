@@ -75,6 +75,16 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	if account.IsTrae() {
 		return s.forwardTraeChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
+	// JoyCode 同语义：color 网关 HMAC 签名 URL 与 ptKey 头族在
+	// sendJoycodeUpstreamRequest 内完成，不走通用 CC 管线。
+	if account.IsJoycode() {
+		return s.forwardJoycodeChatCompletions(ctx, c, account, body, defaultMappedModel)
+	}
+	// DevEco 同语义：MaaS Bearer 鉴权与换票自愈在 sendDevEcoUpstreamRequest 内完成，
+	// 不走通用 CC 管线。
+	if account.IsDevEco() {
+		return s.forwardDevEcoChatCompletions(ctx, c, account, body, defaultMappedModel)
+	}
 	startTime := time.Now()
 
 	// 1. Parse minimal fields needed for routing/billing
@@ -304,6 +314,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	requestID := resp.Header.Get("x-request-id")
+	// 客户端响应一律回显入口模型；底层/上游声明只留在 observer 里供审计计费。
+	// fallback 传 ""：无法确定入口模型时宁可原样透传，也不能把渠道映射后的
+	// originalModel 当成入口模型回显出去。
+	clientModel := clientFacingChatModel(c, "")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 
@@ -367,6 +381,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		line = applyOllamaCloudRawChatCompletionsSSELine(account, line)
 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
+		// observer/usage 已在上面读取原始 payload；此处只改写给客户端的字节。
+		line = rewriteClientFacingChatModelSSELine(line, clientModel)
 
 		writeLine(line)
 		if line == "" {
@@ -538,6 +554,9 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
 	}
 	respBody = applyOllamaCloudRawChatCompletionsResponse(account, respBody)
+	// observer 已读取原始 respBody；此处只改写给客户端的响应体。
+	// fallback 传 ""：无法确定入口模型时不改写，避免回显渠道映射后的 originalModel。
+	respBody = rewriteClientFacingChatModelResponse(respBody, clientFacingChatModel(c, ""))
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)

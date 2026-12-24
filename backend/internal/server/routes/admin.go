@@ -70,6 +70,15 @@ func RegisterAdminRoutes(
 		// Trae 积分/签到与 refresh_token 换票探测
 		registerTraeRoutes(admin, h)
 
+		// JoyCode 浏览器授权登录（粘贴回调完成）
+		registerJoycodeRoutes(admin, h)
+
+		// DevEco 浏览器授权登录（自动回调 + 粘贴兜底）
+		registerDevEcoRoutes(admin, h)
+
+		// 豆包工作：扫码登录、积分查询与每日签到
+		registerDoubaoRoutes(admin, h)
+
 		// 国产供应商（kimi/zhipu/deepseek）额度与余额
 		registerCNProviderRoutes(admin, h)
 
@@ -545,13 +554,53 @@ func registerTraeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	trae := admin.Group("/trae")
 	{
 		trae.POST("/oauth/exchange-token", h.Admin.TraeCredits.ExchangeToken)
-		// 真 OAuth 登录（浏览器授权 + 回调链接粘贴完成；无服务端回调故没有轮询）。
+		// 真 OAuth 登录（浏览器授权；自动回调监听 + 粘贴兜底，poll 供免粘贴轮询）。
 		trae.POST("/oauth/auth-url", h.Admin.TraeOAuth.GenerateAuthURL)
+		trae.POST("/oauth/poll", h.Admin.TraeOAuth.Poll)
 		trae.POST("/oauth/submit", h.Admin.TraeOAuth.Submit)
 		trae.POST("/oauth/cancel", h.Admin.TraeOAuth.Cancel)
 		// 积分与每日签到（UG 域 api.trae.cn，与聊天域指纹不同）。
 		trae.GET("/accounts/:id/credits", h.Admin.TraeCredits.QueryCredits)
 		trae.POST("/accounts/:id/checkin", h.Admin.TraeCredits.Checkin)
+	}
+}
+
+// registerJoycodeRoutes 注册 JoyCode 浏览器授权登录端点。
+// 门户授权完成后 pt_key 回跳 127.0.0.1（桌面端临时端口），服务端收不到回调，
+// 故与 Trae 一样由用户粘贴回调链接完成（无轮询）。
+func registerJoycodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	joycode := admin.Group("/joycode")
+	{
+		joycode.POST("/oauth/auth-url", h.Admin.JoycodeOAuth.GenerateAuthURL)
+		joycode.POST("/oauth/poll", h.Admin.JoycodeOAuth.Poll)
+		joycode.POST("/oauth/submit", h.Admin.JoycodeOAuth.Submit)
+		joycode.POST("/oauth/cancel", h.Admin.JoycodeOAuth.Cancel)
+	}
+}
+
+// registerDevEcoRoutes 注册 DevEco 浏览器授权登录端点。
+// 华为授权完成后门户 302 到 http://127.0.0.1:<port>/callback?tempToken=..&siteId=1&code=..：
+// 部署侧按 127.0.0.1 端口映射到容器时服务端自动截获（免粘贴）；否则用户粘贴回调链接兜底。
+func registerDevEcoRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	deveco := admin.Group("/deveco")
+	{
+		deveco.POST("/oauth/auth-url", h.Admin.DevEcoOAuth.GenerateAuthURL)
+		deveco.POST("/oauth/poll", h.Admin.DevEcoOAuth.Poll)
+		deveco.POST("/oauth/submit", h.Admin.DevEcoOAuth.Submit)
+		deveco.POST("/oauth/cancel", h.Admin.DevEcoOAuth.Cancel)
+	}
+}
+
+// registerDoubaoRoutes 注册豆包工作扫码登录、积分查询与每日签到端点。
+// QR 会话由内存态服务持有（start/poll/cancel），账号级积分与签到走 www.doubao.com。
+func registerDoubaoRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	doubao := admin.Group("/doubao")
+	{
+		doubao.POST("/qr/start", h.Admin.Doubao.QRStart)
+		doubao.GET("/qr/poll", h.Admin.Doubao.QRPoll)
+		doubao.POST("/qr/cancel", h.Admin.Doubao.QRCancel)
+		doubao.GET("/accounts/:id/credits", h.Admin.Doubao.QueryCredits)
+		doubao.POST("/accounts/:id/checkin", h.Admin.Doubao.Checkin)
 	}
 }
 

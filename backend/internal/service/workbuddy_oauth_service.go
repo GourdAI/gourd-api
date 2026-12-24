@@ -49,13 +49,28 @@ const (
 	workbuddyOAuthTokenPath   = "/v2/plugin/auth/token"
 	workbuddyOAuthAccountPath = "/v2/plugin/login/account"
 
-	// workbuddyOAuthPlatform 是 auth/state 的 platform 查询参数，设备流固定 CLI。
-	workbuddyOAuthPlatform = "CLI"
+	// workbuddyOAuthPlatformGlobal 是 global realm auth/state 的 platform 查询参数。
+	// 【2026-12-23 真机翻证】官方桌面端设备码流 CN 发 platform=workbuddy、GL 发
+	// platform=workbuddy-ai（product.json authentication.attributes.platform），
+	// 旧值硬编码 "CLI" 取了顶层字段，两个真机形态都不符（workbuddy2api-panel loginsite
+	// 同款修正）；且官方只对 platform=workbuddy（CN）追加 ww_device_nonce 设备绑定。
+	workbuddyOAuthPlatformCN = "workbuddy"
+	workbuddyOAuthPlatformGL = "workbuddy-ai"
 
-	// workbuddyOAuthUserAgent 是设备流出站 UA，对齐官方 CLI 内置登录实现
-	// （workbuddy2api/cmd/login 的 clientUA）。登录端点只认 CLI 指纹，
-	// 与 chat 出站的桌面端 UA（workbuddyUAFor）不可混用。
-	workbuddyOAuthUserAgent = "CLI/2.63.2 CodeBuddy/2.63.2"
+	// workbuddyOAuthUserAgent* 是设备流出站 UA（桌面端 RPC 族，随 realm）。
+	// 【2026-12-23 真机翻证】2026-10-30 双版本真机抓包：设备码三端点由桌面端 node fetch
+	// 发出，UA 是桌面端 RPC 族三段式；旧值 `CLI/2.63.2 CodeBuddy/2.63.2` 是从旧版 IDE
+	// 客户端抄的，WorkBuddy 分发包里根本不存在这两个串，属于最显眼的非官方指纹。
+	// 版本段与 workbuddyClientVersion 同源（CN 5.13.1 / 内置 CLI 2.185.0；GL 5.12.5 / 2.181.0）。
+	workbuddyOAuthUserAgentCN = "WorkBuddy/" + workbuddyClientVersion + " WorkBuddy/" + workbuddyClientVersion + " CLI/" + workbuddyCLIVersion
+	// workbuddyOAuthUserAgentGL：国际包 UA 第二段是打包期改写后的小写 slug。
+	workbuddyOAuthUserAgentGL = "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"
+
+	// workbuddyOAuthDomain* 设备码端点的 X-Domain 裸主机名：声明「哪个前端在调用」，
+	// 与请求落到哪台机器无关（真机 CN auth/state 打 copilot.tencent.com 但 X-Domain
+	// 恒为 www.workbuddy.cn）。auth/token 端点真机**不发**该头（唯一缺它的端点）。
+	workbuddyOAuthDomainCN = "www.workbuddy.cn"
+	workbuddyOAuthDomainGL = "www.workbuddy.ai"
 
 	// workbuddyOAuthTimeout 单次设备流上游调用的总时长上限：前端轮询间隔远大于该值，
 	// 30s 既覆盖上游抖动，又不会让单次请求把前端轮询串行堵死。
@@ -201,22 +216,57 @@ func workbuddyOAuthHTTPClient(proxyURL string) (*http.Client, error) {
 	return &http.Client{Timeout: workbuddyOAuthTimeout, Transport: transport}, nil
 }
 
-// applyWorkbuddyOAuthHeaders 设置设备流通用请求头（对齐 workbuddy2api/cmd/login 的
-// commonHeaders）：Origin/Referer 随 realm 变化，UA 固定 CLI 指纹。
-func applyWorkbuddyOAuthHeaders(req *http.Request, origin string) {
-	req.Header.Set("Content-Type", "application/json")
+// applyWorkbuddyOAuthHeaders 设置设备流请求头（对齐 workbuddy2api-panel loginsite
+// 的真机头族 EndpointHeaders/HeadersForState/HeadersForToken/HeadersForAccount）：
+//   - 三端点共同拥有：Accept、User-Agent（桌面端 RPC 族）、X-Product: SaaS、
+//     X-Request-ID（32 hex 纯随机）；
+//   - **不发** Origin / Referer / X-Requested-With —— 设备码三端点由桌面端 node fetch
+//     发出，恒无这三个头；浏览器同源语义只属于「打开授权页」那一步；
+//   - Content-Type 只有 POST（auth/state）带，GET 无请求体不带；
+//   - X-Domain：state/account 端点带（裸主机名），token 端点真机不发；
+//   - x-no-* 哨兵值为字符串 "true"（真机形态），不是 "1"。
+//
+// endpoint 取值："state" | "token" | "account"，按端点差异组装。
+func applyWorkbuddyOAuthHeaders(req *http.Request, realm, endpoint string) {
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Origin", origin)
-	req.Header.Set("Referer", origin+"/")
-	req.Header.Set("User-Agent", workbuddyOAuthUserAgent)
+	if realm == "global" {
+		req.Header.Set("User-Agent", workbuddyOAuthUserAgentGL)
+	} else {
+		req.Header.Set("User-Agent", workbuddyOAuthUserAgentCN)
+	}
+	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("X-Request-ID", workbuddyNewMessageID())
+	domain := workbuddyOAuthDomainCN
+	if realm == "global" {
+		domain = workbuddyOAuthDomainGL
+	}
+	switch endpoint {
+	case "state":
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Domain", domain)
+		req.Header.Set("X-Custom-Channel-Id", "unknown")
+		req.Header.Set("X-No-Authorization", "true")
+		req.Header.Set("X-No-User-Id", "true")
+		req.Header.Set("X-No-Enterprise-Id", "true")
+		req.Header.Set("X-No-Department-Info", "true")
+	case "account":
+		req.Header.Set("X-Domain", domain)
+		req.Header.Set("X-No-User-Id", "true")
+		req.Header.Set("X-No-Enterprise-Id", "true")
+		req.Header.Set("X-No-Department-Info", "true")
+	default: // "token"：真机唯一不发 X-Domain 的端点
+		req.Header.Set("X-No-Authorization", "true")
+		req.Header.Set("X-No-User-Id", "true")
+		req.Header.Set("X-No-Enterprise-Id", "true")
+		req.Header.Set("X-No-Department-Info", "true")
+	}
 }
 
 // workbuddyOAuthRequest 发送一次设备流上游请求，返回 HTTP 状态码与原始响应体。
 // 只把传输层问题（建连/读体）转成错误；HTTP 状态与业务信封交由调用方判定——
 // 设备流对「未完成」与「失败」的区分依赖 status + code 组合（见 ExchangeState）。
 // accessToken 非空时附加 Authorization: Bearer（login/account 端点需要）。
-func workbuddyOAuthRequest(ctx context.Context, client *http.Client, method, targetURL, origin string, body []byte, accessToken string) (int, []byte, error) {
+func workbuddyOAuthRequest(ctx context.Context, client *http.Client, method, targetURL, realm, endpoint string, body []byte, accessToken string) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -225,7 +275,7 @@ func workbuddyOAuthRequest(ctx context.Context, client *http.Client, method, tar
 	if err != nil {
 		return 0, nil, infraerrors.Newf(http.StatusBadGateway, "WORKBUDDY_OAUTH_REQUEST_FAILED", "build workbuddy oauth request failed: %v", err)
 	}
-	applyWorkbuddyOAuthHeaders(req, origin)
+	applyWorkbuddyOAuthHeaders(req, realm, endpoint)
 	if token := strings.TrimSpace(accessToken); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -261,10 +311,14 @@ func (s *WorkBuddyOAuthService) GenerateAuthURL(ctx context.Context, realm strin
 	if err != nil {
 		return nil, err
 	}
-	base, origin := s.workbuddyOAuthEndpointsFor(realm)
-	targetURL := base + workbuddyOAuthStatePath + "?" + url.Values{"platform": {workbuddyOAuthPlatform}}.Encode()
+	base, _ := s.workbuddyOAuthEndpointsFor(realm)
+	platform := workbuddyOAuthPlatformCN
+	if realm == "global" {
+		platform = workbuddyOAuthPlatformGL
+	}
+	targetURL := base + workbuddyOAuthStatePath + "?" + url.Values{"platform": {platform}}.Encode()
 	// 设备流约定：state 端点请求体为空 JSON 对象（上游按 Content-Type 校验请求形状）。
-	status, raw, err := workbuddyOAuthRequest(ctx, client, http.MethodPost, targetURL, origin, []byte("{}"), "")
+	status, raw, err := workbuddyOAuthRequest(ctx, client, http.MethodPost, targetURL, realm, "state", []byte("{}"), "")
 	if err != nil {
 		return nil, err
 	}
@@ -333,9 +387,9 @@ func (s *WorkBuddyOAuthService) ExchangeState(ctx context.Context, state, realm 
 	if err != nil {
 		return nil, err
 	}
-	base, origin := s.workbuddyOAuthEndpointsFor(realm)
+	base, _ := s.workbuddyOAuthEndpointsFor(realm)
 	targetURL := base + workbuddyOAuthTokenPath + "?state=" + url.QueryEscape(state)
-	status, raw, err := workbuddyOAuthRequest(ctx, client, http.MethodGet, targetURL, origin, nil, "")
+	status, raw, err := workbuddyOAuthRequest(ctx, client, http.MethodGet, targetURL, realm, "token", nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +425,7 @@ func (s *WorkBuddyOAuthService) ExchangeState(ctx context.Context, state, realm 
 	if strings.TrimSpace(data.AccessToken) == "" {
 		return &WorkBuddyOAuthExchangeResult{Status: WorkBuddyOAuthStatusPending}, nil
 	}
-	account := s.fetchWorkbuddyLoginAccount(ctx, client, base, origin, state, data.AccessToken)
+	account := s.fetchWorkbuddyLoginAccount(ctx, client, base, realm, state, data.AccessToken)
 	info := &WorkBuddyOAuthTokenInfo{
 		AccessToken:  strings.TrimSpace(data.AccessToken),
 		RefreshToken: strings.TrimSpace(data.RefreshToken),
@@ -396,9 +450,9 @@ func (s *WorkBuddyOAuthService) ExchangeState(ctx context.Context, state, realm 
 // best-effort：任何失败（网络/解析/业务 code）都返回零值，绝不阻断凭据回填——
 // 对齐 workbuddy2api/cmd/login runPoll 的「拿不到就用空值」语义（凭据本身已可用，
 // 缺失的展示字段可以后续刷新或人工补录）。
-func (s *WorkBuddyOAuthService) fetchWorkbuddyLoginAccount(ctx context.Context, client *http.Client, base, origin, state, accessToken string) workbuddyLoginAccount {
+func (s *WorkBuddyOAuthService) fetchWorkbuddyLoginAccount(ctx context.Context, client *http.Client, base, realm, state, accessToken string) workbuddyLoginAccount {
 	targetURL := base + workbuddyOAuthAccountPath + "?state=" + url.QueryEscape(state)
-	status, raw, err := workbuddyOAuthRequest(ctx, client, http.MethodGet, targetURL, origin, nil, accessToken)
+	status, raw, err := workbuddyOAuthRequest(ctx, client, http.MethodGet, targetURL, realm, "account", nil, accessToken)
 	if err != nil || status >= 400 {
 		return workbuddyLoginAccount{}
 	}

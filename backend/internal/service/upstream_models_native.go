@@ -38,6 +38,12 @@ var nativeModelCatalogFetchers = map[string]func(s *AccountTestService) nativeMo
 	PlatformWorkbuddy: func(s *AccountTestService) nativeModelCatalogFetcher {
 		return s.fetchWorkbuddyUpstreamModels
 	},
+	PlatformJoycode: func(s *AccountTestService) nativeModelCatalogFetcher {
+		return s.fetchJoycodeUpstreamModels
+	},
+	PlatformDevEco: func(s *AccountTestService) nativeModelCatalogFetcher {
+		return s.fetchDevEcoUpstreamModels
+	},
 }
 
 // fetchNativeModelCatalog 分派原生目录拉取。handled=false 表示该平台走通用路径。

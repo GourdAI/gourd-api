@@ -82,6 +82,8 @@ func TestClassifyTraeBusinessError(t *testing.T) {
 		{"0", traeErrorClassNone},
 		{"  ", traeErrorClassNone},
 		{"1005", traeErrorClassQuota},
+		{"4011", traeErrorClassQuota}, // 每日免费额度上限（2026-12-24 实测 access_rejected [U002]）
+		{"4021", traeErrorClassQuota}, // 4011 同义
 		{"1001", traeErrorClassSession},
 		{"401", traeErrorClassSession},
 		{"4010", traeErrorClassRestrict},

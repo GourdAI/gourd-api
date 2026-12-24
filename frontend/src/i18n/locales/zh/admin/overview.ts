@@ -920,6 +920,8 @@ export default {
         workbuddy: 'WorkBuddy',
         qoder: 'Qoder',
         trae: 'Trae',
+        joycode: 'JoyCode',
+        deveco: 'DevEco Code',
         composite: 'Composite',
       },
       saving: '保存中...',

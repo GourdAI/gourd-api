@@ -292,7 +292,7 @@ func (s *OpenAIGatewayService) SelectAccountForTokenCount(
 // handler 调度入口仍需导出，保持导出名。）
 func NormalizeOpenAICompatiblePlatform(platform string) string {
 	switch platform {
-	case PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformWorkbuddy, PlatformQoder, PlatformTrae:
+	case PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformWorkbuddy, PlatformQoder, PlatformTrae, PlatformJoycode, PlatformDevEco:
 		return platform
 	default:
 		return PlatformOpenAI
@@ -1230,15 +1230,19 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 							return selection, nil
 						}
 
-						waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
-						if waitingCount < cfg.StickySessionMaxWaiting {
-							return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
-								AccountID:      accountID,
-								MaxConcurrency: account.Concurrency,
-								Timeout:        cfg.StickySessionWaitTimeout,
-								MaxWaiting:     cfg.StickySessionMaxWaiting,
-							})
-						}
+						// Sticky account is busy (no free concurrency slot). Do NOT park this
+						// request behind it: the previous code returned a StickySessionWaitTimeout
+						// WaitPlan here (120s by default) whenever the bounded wait queue had
+						// room, so with concurrency=1 a single in-flight request blocked the whole
+						// sticky session for up to 120s and then surfaced a 429 "Concurrency limit
+						// exceeded for account" while every other account sat idle — the reported
+						// "限流后不换渠道、一直绑定同一账号" symptom. This mirrors the advanced
+						// scheduler's concurrency_full sticky escape: spill over to Layer 2
+						// immediately. Layer 2 grabs an idle account when one exists and — because
+						// stickySpillover is set — leaves the durable sticky binding untouched, so
+						// the conversation migrates back to the sticky account as soon as it frees
+						// up. Only when the entire pool is busy does Layer 3's bounded fallback
+						// wait apply.
 						stickySpillover = true
 					}
 				}

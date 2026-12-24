@@ -40,7 +40,7 @@ describe("admin settings auth source defaults helpers", () => {
     expect(state.email).toEqual({
       balance: 9.5,
       concurrency: 3,
-      subscriptions: [{ total_limit_usd: 5, validity_days: 30 }],
+      subscriptions: [{ total_limit_usd: 5, validity_days: 30, reset_period: 'none' }],
       grant_on_signup: false,
       grant_on_first_bind: true,
       platform_quotas: allNullQuotas,
@@ -48,7 +48,7 @@ describe("admin settings auth source defaults helpers", () => {
     expect(state.linuxdo).toEqual({
       balance: 6,
       concurrency: 8,
-      subscriptions: [{ total_limit_usd: 20, validity_days: 60 }],
+      subscriptions: [{ total_limit_usd: 20, validity_days: 60, reset_period: 'none' }],
       grant_on_signup: true,
       grant_on_first_bind: false,
       platform_quotas: allNullQuotas,

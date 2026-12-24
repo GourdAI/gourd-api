@@ -12,6 +12,8 @@ import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiErro
 export const TRAE_OAUTH_SESSION_TTL_MS = 15 * 60 * 1000
 /** 倒计时刷新间隔（毫秒）：只用于渲染 mm:ss，不参与任何请求判定。 */
 export const TRAE_OAUTH_COUNTDOWN_TICK_MS = 1000
+/** 自动回调轮询间隔（毫秒）：对齐 JoyCode / WorkBuddy 轮询节奏。 */
+export const TRAE_OAUTH_POLL_INTERVAL_MS = 2500
 
 /** submitCallback 的成功结果：凭据（snake_case）+ 后端推导出的账号名。 */
 export type TraeOAuthSubmitResult = {
@@ -29,21 +31,42 @@ export type TraeOAuthDeviceIdentity = {
 }
 
 /**
- * Trae 真 OAuth 浏览器登录 composable（镜像 useQoderOAuth 的结构与错误处理）。
+ * Trae 真 OAuth 浏览器登录 composable（半自动·免粘贴，对齐 useJoycodeOAuth 体验）。
  *
- * 与 Qoder / WorkBuddy 的关键差异：**没有轮询**。Trae 授权页把回调地址限定为
- * `http://127.0.0.1:<port>/authorize`（上游前端正则硬校验，https/公网域名/localhost
- * 均被判 invalidUrl），而回跳是**浏览器**执行的——127.0.0.1 解析到的是管理员自己的
- * 机器，与面板部署在哪无关，所以服务端永远收不到回调。流程是「点登录 → 新标签完成
- * 登录 → 浏览器停在 127.0.0.1（显示无法访问属正常）→ 把地址栏整串粘回 → 提交」。
+ * 凭据回收有两条路：
+ *  A. 自动回调（callbackPort>0 时）：发起登录后服务端从端口池 39200-39299 启动临时
+ *     监听（部署侧按 127.0.0.1 端口映射到容器）；用户在浏览器完成 Trae 登录后，
+ *     授权页 302 到 http://127.0.0.1:<port>/authorize?... 被服务端截获换票，
+ *     本 composable 每 2.5s 轮询后端 poll 端点，拿到凭据自动回填（succeeded）。
+ *  B. 粘贴兜底（needsPaste 恒为 true）：Trae 授权页把回调限定为 127.0.0.1（上游前端
+ *     正则硬校验）——从另一台机器访问管理台时回跳落在浏览器本机，服务端收不到，
+ *     用户把地址栏整串粘回 submit，任意部署位置都可用。
+ *
  * 会话 15 分钟过期，用 expires_at 驱动倒计时；超时后提示重新发起并禁用提交。
  */
-export function useTraeOAuth() {
+export function useTraeOAuth(
+  onSucceeded?: (credentials: Record<string, string>, accountName: string) => void
+) {
   const appStore = useAppStore()
   const { t } = useI18n()
 
   const loginUrl = ref('')
   const loginId = ref('')
+  /** 自动回调端口（>0 表示服务端已启动临时监听，走轮询等凭据自动回填）。 */
+  const callbackPort = ref(0)
+  /** 是否已自动拿到凭据（组件据此隐藏粘贴兜底区）。 */
+  const autoCompleted = ref(false)
+  /**
+   * 自动回调这条路是否已确认失败（回调换票被拒等）。为 true 时组件必须把
+   * 粘贴兜底展开成可见——否则用户只剩一个永远转圈的加载态。
+   */
+  const autoFailed = ref(false)
+  /**
+   * 用户手动展开粘贴兜底（自动回调就绪时默认折叠，避免干扰主路径；
+   * 远程访问管理台时授权页固定回跳浏览器本机 127.0.0.1，自动回调必然收不到，
+   * 必须留一条手动出路）。
+   */
+  const manualFallbackOpen = ref(false)
   // 回调地址前缀（形如 http://127.0.0.1:xxxx/authorize）：粘贴框 placeholder 提示用。
   const callbackUrlPrefix = ref('')
   /**
@@ -65,12 +88,80 @@ export function useTraeOAuth() {
   const expiresAtMs = ref(0)
   const remainingMs = ref(0)
   let countdownTimer: ReturnType<typeof setInterval> | null = null
+  let pollTimer: ReturnType<typeof setInterval> | null = null
 
   const clearCountdown = () => {
     if (countdownTimer !== null) {
       clearInterval(countdownTimer)
       countdownTimer = null
     }
+  }
+
+  const clearPolling = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+  }
+
+  /** 轮询后端：自动回调收齐后拿凭据（一次性消费）。 */
+  const startPolling = () => {
+    clearPolling()
+    if (!loginId.value || callbackPort.value <= 0) return
+    pollTimer = setInterval(async () => {
+      // 会话已结束/过期/已自动完成 → 停轮询。
+      if (!loginId.value || remainingMs.value <= 0 || autoCompleted.value) {
+        clearPolling()
+        return
+      }
+      try {
+        const response = await adminAPI.trae.pollTraeOAuthLogin({
+          login_id: loginId.value,
+        })
+        if (response.status === 'completed' && response.credentials) {
+          clearPolling()
+          clearCountdown()
+          autoCompleted.value = true
+          const credentials = response.credentials
+          // 换票得到的设备号才是与上游 token 真正绑定的值，同步下来供「重新登录」复用。
+          if (credentials.device_id) deviceId.value = String(credentials.device_id)
+          if (credentials.machine_id) machineId.value = String(credentials.machine_id)
+          // 成功后会话作废：清空 login_id / 粘贴框，避免多余 cancel 与重复提交。
+          loginId.value = ''
+          remainingMs.value = 0
+          pastedUrl.value = ''
+          if (onSucceeded) onSucceeded(credentials, response.account_name || '')
+        }
+        // status=pending：用户尚未在浏览器完成登录，继续等。
+      } catch (err: any) {
+        // 会话不存在/已过期（404/410）→ 停轮询（错误信息走既有 error 展示）。
+        const status = Number((err as { status?: number })?.status)
+        const reason = (err as { reason?: string })?.reason
+        const sessionGone =
+          status === 410 ||
+          status === 404 ||
+          reason === 'TRAE_LOGIN_EXPIRED' ||
+          reason === 'TRAE_LOGIN_NOT_FOUND'
+        if (sessionGone) {
+          clearPolling()
+          clearCountdown()
+          remainingMs.value = 0
+          error.value = extractApiErrorMessage(err, t('admin.accounts.trae.oauth.expired'))
+          return
+        }
+        // 回调换票失败（上游拒绝等）：后端已把会话标成终态错误，继续轮询只会拿到
+        // 同一个错误空转到超时。立即停轮询并上抛，让用户改走粘贴兜底。
+        // 注意：不能清 remainingMs —— 会话本身仍然有效，粘贴兜底还要用它提交。
+        clearPolling()
+        autoFailed.value = true
+        error.value = extractI18nErrorMessage(
+          err,
+          t,
+          'admin.accounts.trae.oauth.errors',
+          t('admin.accounts.trae.oauth.autoFailed')
+        )
+      }
+    }, TRAE_OAUTH_POLL_INTERVAL_MS)
   }
 
   /** 会话是否仍有效（已发起且未过期）。 */
@@ -109,8 +200,13 @@ export function useTraeOAuth() {
 
   const resetState = () => {
     clearCountdown()
+    clearPolling()
     loginUrl.value = ''
     loginId.value = ''
+    callbackPort.value = 0
+    autoCompleted.value = false
+    autoFailed.value = false
+    manualFallbackOpen.value = false
     callbackUrlPrefix.value = ''
     pastedUrl.value = ''
     deviceId.value = ''
@@ -149,10 +245,15 @@ export function useTraeOAuth() {
         : machineId.value
 
     clearCountdown()
+    clearPolling()
     loading.value = true
     error.value = ''
     loginUrl.value = ''
     loginId.value = ''
+    callbackPort.value = 0
+    autoCompleted.value = false
+    autoFailed.value = false
+    manualFallbackOpen.value = false
     callbackUrlPrefix.value = ''
     pastedUrl.value = ''
     expiresAtMs.value = 0
@@ -172,6 +273,7 @@ export function useTraeOAuth() {
       const response = await adminAPI.trae.startTraeOAuthLogin(payload)
       loginUrl.value = response.login_url || ''
       loginId.value = response.login_id || ''
+      callbackPort.value = Number(response.callback_port) || 0
       callbackUrlPrefix.value = response.callback_url_prefix || ''
       // 以后端回显为准（不合法/缺省的入参会被后端静默丢弃并新生成，回显才是真值）。
       deviceId.value = response.device_id || nextDeviceId
@@ -183,6 +285,8 @@ export function useTraeOAuth() {
       expiresAtMs.value =
         Number.isFinite(issued) && issued > 0 ? issued * 1000 : Date.now() + TRAE_OAUTH_SESSION_TTL_MS
       startCountdown()
+      // 自动回调就绪 → 轮询等凭据；否则只能靠粘贴兜底。
+      startPolling()
       return Boolean(loginId.value)
     } catch (err: any) {
       error.value = extractApiErrorMessage(err, t('admin.accounts.trae.oauth.startFailed'))
@@ -231,9 +335,11 @@ export function useTraeOAuth() {
       // 新设备号，白白多占一个上游设备槽。
       if (credentials.device_id) deviceId.value = String(credentials.device_id)
       if (credentials.machine_id) machineId.value = String(credentials.machine_id)
-      // 换票成功后会话作废：停表并清空 login_id / 粘贴框，避免关闭弹窗时再发一次
+      // 换票成功后会话作废：停表停轮询并清空 login_id / 粘贴框，避免关闭弹窗时再发一次
       // 多余 cancel，也让提交按钮自动回到禁用态（防用户重复提交同一回调链接）。
       clearCountdown()
+      clearPolling()
+      autoCompleted.value = true
       remainingMs.value = 0
       loginId.value = ''
       pastedUrl.value = ''
@@ -275,6 +381,7 @@ export function useTraeOAuth() {
   const cancelLogin = async (): Promise<void> => {
     const currentLoginId = loginId.value
     clearCountdown()
+    clearPolling()
     if (!currentLoginId) return
     loginId.value = ''
     remainingMs.value = 0
@@ -285,13 +392,18 @@ export function useTraeOAuth() {
     }
   }
 
-  // 组件侧负责在关闭弹窗 / 卸载时调用 stopCountdown() 与 cancelLogin()（与
-  // useQoderOAuth 让调用方 stopPolling 的纪律保持一致，不在 composable 里挂生命周期）。
+  // 组件侧负责在关闭弹窗 / 卸载时调用 stopCountdown() 与 cancelLogin()（cancelLogin
+  // 内部已停轮询；与 useQoderOAuth 让调用方 stopPolling 的纪律保持一致，不在
+  // composable 里挂生命周期）。
 
   return {
     // state
     loginUrl,
     loginId,
+    callbackPort,
+    autoCompleted,
+    autoFailed,
+    manualFallbackOpen,
     callbackUrlPrefix,
     pastedUrl,
     deviceId,

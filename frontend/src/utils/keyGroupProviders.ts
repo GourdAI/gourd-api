@@ -15,6 +15,8 @@ const PROVIDER_BY_PLATFORM: Record<GroupPlatform, KeyGroupProvider> = {
   workbuddy: 'domestic',
   qoder: 'domestic',
   trae: 'domestic',
+  joycode: 'domestic',
+  deveco: 'domestic',
   gemini: 'other',
   grok: 'other',
   antigravity: 'other',

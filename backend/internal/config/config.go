@@ -1143,6 +1143,9 @@ type GatewayConfig struct {
 
 	// Trae: Trae 平台的每日签到与积分查询配置。
 	Trae GatewayTraeConfig `mapstructure:"trae"`
+
+	// Doubao: 豆包工作平台的每日签到与积分查询配置。
+	Doubao GatewayDoubaoConfig `mapstructure:"doubao"`
 }
 
 // GatewayGrokConfig holds Grok-specific gateway scheduling knobs.
@@ -1291,6 +1294,20 @@ type GatewayTraeConfig struct {
 	// 动机与 WorkBuddy 相同：HTTP 头层自称 Trae IDE / VSCode 插件（X-Market-Client-Id
 	// 等一整套），传输层若仍发 Go 标准库 ClientHello 就是两层身份矛盾。
 	TLSFingerprintEnabled bool `mapstructure:"tls_fingerprint_enabled"`
+}
+
+// GatewayDoubaoConfig holds Doubao-specific credits/checkin knobs.
+//
+// 触发模型与 Trae 对齐：hours 列表里的每个整点打开一个「执行窗口」，窗口内
+// 逐号推进（不是全量齐发），详见 spread_window_seconds / account_gap_* 三项。
+type GatewayDoubaoConfig struct {
+	CheckinEnabled bool  `mapstructure:"checkin_enabled"`
+	CheckinHours   []int `mapstructure:"checkin_hours"`
+
+	// --- 防封错峰参数（语义与 gateway.trae.* 同名项完全一致）---
+	SpreadWindowSeconds  int `mapstructure:"spread_window_seconds"`
+	AccountGapMinSeconds int `mapstructure:"account_gap_min_seconds"`
+	AccountGapMaxSeconds int `mapstructure:"account_gap_max_seconds"`
 }
 
 type GatewayLiveConfig struct {
@@ -2221,6 +2238,10 @@ func setDefaults() {
 		"api.trae.com.cn",             // Trae CN OAuth 换票域
 		"api.trae.ai",                 // Trae intl UG 域（积分/签到）
 		"api-sg-central.trae.ai",      // Trae intl OAuth 换票域
+		"www.doubao.com",              // 豆包签到/登录唯一出站域
+		"api-ai.jd.com",               // JoyCode color 网关唯一出站域（聊天/模型目录）
+		"joycode-api.jd.com",          // JoyCode 登录初始化/凭据校验域（userInfo）
+		"cn.devecostudio.huawei.com",     // DevEco MaaS 网关唯一出站域（聊天/模型目录/换票/登录）
 		"generativelanguage.googleapis.com",
 		"cloudcode-pa.googleapis.com",
 		"*.openai.azure.com",
@@ -2666,6 +2687,12 @@ func setDefaults() {
 	viper.SetDefault("gateway.trae.account_gap_max_seconds", 480)
 	// Trae 出站 TLS 指纹默认开启（与 HTTP 层 IDE/插件身份自洽；账号可显式关闭）。
 	viper.SetDefault("gateway.trae.tls_fingerprint_enabled", true)
+	// Doubao 每日签到（默认 9 点首发 + 21 点兜底），错峰参数与 Trae 同口径。
+	viper.SetDefault("gateway.doubao.checkin_enabled", true)
+	viper.SetDefault("gateway.doubao.checkin_hours", []int{9, 21})
+	viper.SetDefault("gateway.doubao.spread_window_seconds", 43200)
+	viper.SetDefault("gateway.doubao.account_gap_min_seconds", 180)
+	viper.SetDefault("gateway.doubao.account_gap_max_seconds", 480)
 	viper.SetDefault("gateway.image_concurrency.enabled", false)
 	viper.SetDefault("gateway.image_concurrency.max_concurrent_requests", 0)
 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)

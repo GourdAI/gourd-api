@@ -72,6 +72,25 @@
   <svg v-else-if="platform === 'trae'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
     <path d="M3.2 3h17.6l-2.2 4.1H5.4L3.2 3zm8.15 5.6h1.3L16.2 21h-3.1l-1.75-9.3L9.6 21H6.5l4.85-12.4z" />
   </svg>
+  <!-- JoyCode mark (JD-style rounded square with a code bracket glyph, brand red) -->
+  <svg v-else-if="platform === 'joycode'" :class="sizeClass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="3" width="18" height="18" rx="4.5" />
+    <path d="M10 9.5 7.5 12l2.5 2.5M14 9.5l2.5 2.5-2.5 2.5" />
+  </svg>
+  <!-- Doubao Work mark (simple round robot face, no external assets) -->
+  <svg v-else-if="platform === 'doubao'" :class="sizeClass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+    <rect x="3" y="6" width="18" height="14" rx="5" />
+    <path stroke-linecap="round" d="M12 3v3M8.5 12.5h.01M15.5 12.5h.01M9 16.5h6" />
+    <circle cx="12" cy="3" r="1.2" fill="currentColor" stroke="none" />
+  </svg>
+  <!-- DevEco Code mark (HarmonyOS-style layered arcs, blue) -->
+  <svg v-else-if="platform === 'deveco'" :class="sizeClass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <path d="M5 16.5a9.9 9.9 0 0 1 0-9" />
+    <path d="M9 19a14.9 14.9 0 0 1 0-14" />
+    <path d="M13 21a19.6 19.6 0 0 1 0-18" />
+    <path d="M17 22a24 24 0 0 1 0-20" />
+    <circle cx="3.2" cy="12" r="1.4" fill="currentColor" stroke="none" />
+  </svg>
   <!-- DeepSeek official logo mark (whale) -->
   <svg v-else-if="platform === 'deepseek'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
     <path
@@ -95,10 +114,11 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { GroupPlatform } from '@/types'
+import type { AccountPlatform, GroupPlatform } from '@/types'
 
 interface Props {
-  platform?: GroupPlatform
+  /** AccountPlatform 含账号专属平台（如 doubao），它们不参与分组路由但仍需图标。 */
+  platform?: GroupPlatform | AccountPlatform
   size?: 'xs' | 'sm' | 'md' | 'lg'
 }
 

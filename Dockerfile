@@ -41,6 +41,9 @@ RUN --mount=type=cache,id=sub2api-pnpm-store,target=/root/.local/share/pnpm/stor
 # Copy only that subtree to keep the build dependency minimal.
 COPY frontend/ ./
 COPY docs/legal/ /app/docs/legal/
+# AccountsView 已超 500KB chunk，vite 压缩需要更大堆；默认堆在构建机上
+# 会触发 "Ineffective mark-compacts near heap limit"（exit 134）。
+ENV NODE_OPTIONS=--max-old-space-size=4096
 RUN pnpm run build
 
 # -----------------------------------------------------------------------------

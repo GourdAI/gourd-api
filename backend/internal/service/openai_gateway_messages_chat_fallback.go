@@ -148,7 +148,10 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	if err != nil {
 		return nil, err
 	}
-	anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, originalModel)
+	// 客户端响应回显入口模型；原始 ccResp 已由 readCCUpstreamJSONResponse 里的
+	// observer 记录，计费/ops 仍走 originalModel（渠道映射后的值），不受此处影响。
+	clientModel := clientFacingChatModel(c, originalModel)
+	anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, clientModel)
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -183,7 +186,10 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
-	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(originalModel)
+	// message_start 等事件的 message.model 全部取自 state.Model（仅当为空才
+	// 回落上游 chunk.Model），这里传入口模型即可覆盖整条流，避免内部代号泄漏。
+	clientModel := clientFacingChatModel(c, originalModel)
+	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(clientModel)
 	clientDisconnected := false
 
 	// 与 responses 兄弟不同：客户端断开后仍继续做事件转换（喂 anthropicState），

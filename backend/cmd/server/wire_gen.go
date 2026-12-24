@@ -241,6 +241,13 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	traeCreditsHandler := admin.NewTraeCreditsHandler(traeCreditsService, traeOAuthService)
 	traeLoginService := service.NewTraeLoginService(traeOAuthService)
 	traeLoginHandler := admin.NewTraeLoginHandler(traeLoginService)
+	joycodeLoginService := service.NewJoycodeLoginService(httpUpstream, configConfig)
+	devecoLoginService := service.NewDevEcoLoginService(httpUpstream, configConfig)
+	devecoLoginHandler := admin.NewDevEcoLoginHandler(devecoLoginService)
+	joycodeLoginHandler := admin.NewJoycodeLoginHandler(joycodeLoginService)
+	doubaoQRLoginService := service.NewDoubaoQRLoginService(proxyRepository, httpUpstream, configConfig)
+	doubaoCreditsService := service.ProvideDoubaoCreditsService(accountRepository, proxyRepository, httpUpstream, configConfig)
+	doubaoHandler := admin.NewDoubaoHandler(doubaoQRLoginService, doubaoCreditsService)
 	cnProviderQuotaService := service.ProvideCNProviderQuotaService(accountRepository, proxyRepository, httpUpstream, configConfig)
 	cnProviderBalanceService := service.ProvideCNProviderBalanceService(accountRepository, proxyRepository, httpUpstream, configConfig)
 	cnProviderHandler := admin.NewCNProviderHandler(cnProviderQuotaService, cnProviderBalanceService)
@@ -300,7 +307,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	auditLogService := service.ProvideAuditLogService(auditLogRepository, settingService)
 	auditLogHandler := admin.NewAuditLogHandler(auditLogService, totpService)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db)
-	adminHandlers := handler.ProvideAdminHandlers(dashboardHandler, adminUserHandler, groupHandler, accountHandler, adminAnnouncementHandler, dataManagementHandler, backupHandler, oAuthHandler, openAIOAuthHandler, geminiOAuthHandler, antigravityOAuthHandler, grokOAuthHandler, workBuddyOAuthHandler, workBuddyCreditsHandler, qoderOAuthHandler, qoderCreditsHandler, traeCreditsHandler, traeLoginHandler, cnProviderHandler, proxyHandler, adminRedeemHandler, promoHandler, settingHandler, opsHandler, systemHandler, adminSubscriptionHandler, adminUsageHandler, userAttributeHandler, errorPassthroughHandler, tlsFingerprintProfileHandler, pluginHandler, adminAPIKeyHandler, scheduledTestHandler, channelHandler, channelMonitorHandler, channelMonitorRequestTemplateHandler, contentModerationHandler, promptAdminHandler, paymentHandler, affiliateHandler, complianceHandler, auditLogHandler, upstreamBillingProbeService, ollamaCloudUsageService)
+	adminHandlers := handler.ProvideAdminHandlers(dashboardHandler, adminUserHandler, groupHandler, accountHandler, adminAnnouncementHandler, dataManagementHandler, backupHandler, oAuthHandler, openAIOAuthHandler, geminiOAuthHandler, antigravityOAuthHandler, grokOAuthHandler, workBuddyOAuthHandler, workBuddyCreditsHandler, qoderOAuthHandler, qoderCreditsHandler, traeCreditsHandler, traeLoginHandler, joycodeLoginHandler, devecoLoginHandler, doubaoHandler, cnProviderHandler, proxyHandler, adminRedeemHandler, promoHandler, settingHandler, opsHandler, systemHandler, adminSubscriptionHandler, adminUsageHandler, userAttributeHandler, errorPassthroughHandler, tlsFingerprintProfileHandler, pluginHandler, adminAPIKeyHandler, scheduledTestHandler, channelHandler, channelMonitorHandler, channelMonitorRequestTemplateHandler, contentModerationHandler, promptAdminHandler, paymentHandler, affiliateHandler, complianceHandler, auditLogHandler, upstreamBillingProbeService, ollamaCloudUsageService)
 	usageRecordWorkerPool := service.NewUsageRecordWorkerPool(configConfig)
 	userMsgQueueCache := repository.NewUserMsgQueueCache(redisClient)
 	userMessageQueueService := service.ProvideUserMessageQueueService(userMsgQueueCache, rpmCache, configConfig)
@@ -356,6 +363,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	workBuddyCheckinService := service.ProvideWorkBuddyCheckinService(workBuddyCreditsService, accountRepository, configConfig)
 	qoderCheckinService := service.ProvideQoderCheckinService(qoderCreditsService, accountRepository, configConfig)
 	traeCheckinService := service.ProvideTraeCheckinService(traeCreditsService, accountRepository, configConfig)
+	doubaoCheckinService := service.ProvideDoubaoCheckinService(doubaoCreditsService, accountRepository, configConfig)
 	openAICodexVersionSyncService := service.ProvideOpenAICodexVersionSyncService(settingRepository, settingService, gitHubReleaseClient)
 	proxyExpiryService := service.ProvideProxyExpiryService(proxyRepository)
 	subscriptionExpiryService := service.ProvideSubscriptionExpiryService(userSubscriptionRepository, settingRepository, notificationEmailService, leaderLockCache, db)
@@ -366,7 +374,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorRunner := service.ProvideChannelMonitorRunner(channelMonitorService, settingService, channelMonitorQuotaFetcher)
 	channelMonitorV2Aggregator := service.ProvideChannelMonitorV2Aggregator(channelMonitorV2Repository, db, settingService)
 	userPlatformQuotaUsageFlusher := service.ProvideUserPlatformQuotaUsageFlusher(configConfig, billingCache, serviceUserPlatformQuotaRepository, timingWheelService)
-	v := provideCleanup(client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, workBuddyCheckinService, workBuddyTasksService, qoderCheckinService, traeCheckinService, openAICodexVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, ollamaCloudUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager)
+	v := provideCleanup(client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, workBuddyCheckinService, workBuddyTasksService, qoderCheckinService, traeCheckinService, doubaoCheckinService, openAICodexVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, ollamaCloudUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager)
 	application := &Application{
 		Server:        httpServer,
 		PromptAudit:   promptService,
@@ -417,6 +425,7 @@ func provideCleanup(
 	workBuddyTasks *service.WorkBuddyTasksService,
 	qoderCheckin *service.QoderCheckinService,
 	traeCheckin *service.TraeCheckinService,
+	doubaoCheckinService *service.DoubaoCheckinService,
 	codexVersionSync *service.OpenAICodexVersionSyncService,
 	proxyExpiry *service.ProxyExpiryService,
 	subscriptionExpiry *service.SubscriptionExpiryService,
@@ -607,6 +616,12 @@ func provideCleanup(
 			{"TraeCheckinService", func() error {
 				if traeCheckin != nil {
 					traeCheckin.Stop()
+				}
+				return nil
+			}},
+			{"DoubaoCheckinService", func() error {
+				if doubaoCheckinService != nil {
+					doubaoCheckinService.Stop()
 				}
 				return nil
 			}},

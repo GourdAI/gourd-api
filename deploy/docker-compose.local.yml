@@ -35,6 +35,9 @@ services:
         hard: 100000
     ports:
       - "${BIND_HOST:-0.0.0.0}:${SERVER_PORT:-8080}:8080"
+      # JoyCode 浏览器登录自动回调端口池（仅发布到宿主机回环 + authKey 校验兜底）。
+      # 不映射时自动回调不通，前端会降级为「粘贴回调地址」兜底路径。
+      - "127.0.0.1:39200-39299:39200-39299"
     volumes:
       # Local directory mapping for easy migration
       - ./data:/app/data:Z

@@ -4859,7 +4859,11 @@ const platformFilterOptions = computed(() => [
 ]);
 
 const compositeRoutePlatformOptions = computed(() => [
-  ...CONCRETE_PLATFORM_OPTIONS,
+  // doubao 是账号专属平台，不参与分组/组合路由目标。
+  ...CONCRETE_PLATFORM_OPTIONS.filter(
+    (option): option is Exclude<(typeof CONCRETE_PLATFORM_OPTIONS)[number], { value: "doubao" }> =>
+      option.value !== "doubao"
+  ),
 ]);
 
 const compositeRouteEndpointOptions = computed(() => [

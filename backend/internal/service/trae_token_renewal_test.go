@@ -135,6 +135,156 @@ func TestTraeTokenRefresher_NeedsRefresh(t *testing.T) {
 	}
 }
 
+// TestTraeTokenRefresher_NeedsRefresh_Keepalive 钉住「定期强制保活」判据：
+// 距上次换票超过 traeTokenKeepaliveInterval 即强制刷新（即便 expires_at 还很新），
+// 水位缺失（存量老账号）不立即触发，避免上线瞬间全量换票。
+// 2026-12-14 Trae「每月重登」事件的根因回归防护。
+func TestTraeTokenRefresher_NeedsRefresh_Keepalive(t *testing.T) {
+	r := NewTraeTokenRefresher(nil, nil, nil)
+	now := time.Now()
+	freshExpiry := now.Add(30 * 24 * time.Hour).Unix()
+
+	// 1. 水位超期 + expires_at 还很新 → 必须强制刷新（保活兜底）。
+	stale := &Account{ID: 201, Platform: PlatformTrae, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"access_token":          "at",
+		"refresh_token":         "rt",
+		"expires_at":            freshExpiry,
+		"last_token_refresh_at": now.Add(-traeTokenKeepaliveInterval - time.Hour).Unix(),
+	}}
+	require.True(t, r.NeedsRefresh(stale, 30*time.Minute),
+		"距上次换票超过保活周期时必须强制刷新，否则长期停用账号的 refresh 会在上游静默作废")
+
+	// 2. 水位在周期内 + expires_at 还很新 → 不刷新（无谓换票会放大轮换失败风险）。
+	recent := &Account{ID: 202, Platform: PlatformTrae, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"access_token":          "at",
+		"refresh_token":         "rt",
+		"expires_at":            freshExpiry,
+		"last_token_refresh_at": now.Add(-24 * time.Hour).Unix(),
+	}}
+	require.False(t, r.NeedsRefresh(recent, 30*time.Minute))
+
+	// 3. 水位缺失（老账号/手工导入）→ 不触发保活，仍按常规窗口判定。
+	legacy := &Account{ID: 203, Platform: PlatformTrae, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"access_token":  "at",
+		"refresh_token": "rt",
+		"expires_at":    freshExpiry,
+	}}
+	require.False(t, r.NeedsRefresh(legacy, 30*time.Minute),
+		"水位缺失不得立即触发保活，等常规窗口换票时写入水位后再进入保活节奏")
+
+	// 4. 水位异常（未来时间戳，时钟回拨）→ 视为已到期。
+	skewed := &Account{ID: 204, Platform: PlatformTrae, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"access_token":          "at",
+		"refresh_token":         "rt",
+		"expires_at":            freshExpiry,
+		"last_token_refresh_at": now.Add(time.Hour).Unix(),
+	}}
+	require.True(t, r.NeedsRefresh(skewed, 30*time.Minute),
+		"未来时间戳按 0 处理即视为保活到期；换票成功会重置水位自愈")
+
+	// 5. 无 refresh_token 时保活不生效（CanRefresh 已挡，此处防御）。
+	noRT := &Account{ID: 205, Platform: PlatformTrae, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"access_token":          "at",
+		"last_token_refresh_at": now.Add(-60 * 24 * time.Hour).Unix(),
+	}}
+	require.False(t, r.NeedsRefresh(noRT, 30*time.Minute))
+}
+
+// captureCredentialRepo 捕获 UpdateCredentials 收到的完整凭据 map。
+type captureCredentialRepo struct {
+	mockAccountRepoForGemini
+	savedCredentials map[string]any
+}
+
+func (r *captureCredentialRepo) UpdateCredentials(_ context.Context, _ int64, creds map[string]any) error {
+	r.savedCredentials = creds
+	return nil
+}
+
+// TestTraeTokenRefresher_RefreshWritesKeepaliveWatermark_RequestPath 钉住**共用换票实现**
+// （trae_token.go，网关请求路径 / 积分签到 / 连接测试三条链路共用）成功后同样必须推平
+// last_token_refresh_at 水位：只记后台路径会让请求路径频繁换票的账号被后台误判为
+// 保活到期，再做一次无谓的 refresh_token 轮换。
+func TestTraeTokenRefresher_RefreshWritesKeepaliveWatermark_RequestPath(t *testing.T) {
+	newToken := zzTraeJWT(t, time.Now().Add(96*time.Hour).Unix())
+	repo := &captureCredentialRepo{}
+	refresher := &traeTokenRefresher{
+		repo:     repo,
+		validate: func(raw string) (string, error) { return raw, nil },
+		do: func(ctx context.Context, req *http.Request, _ *Account) (*http.Response, error) {
+			return (&http.Client{}).Do(req)
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Result":{"Token":"` + newToken + `","RefreshToken":"rt-rotated"}}`))
+	}))
+	defer srv.Close()
+
+	account := &Account{
+		ID:       402,
+		Platform: PlatformTrae,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"access_token":          zzTraeJWT(t, time.Now().Add(time.Hour).Unix()),
+			"refresh_token":         "rt-old",
+			"oauth_base_url":        srv.URL,
+			"last_token_refresh_at": time.Now().Add(-60 * 24 * time.Hour).Unix(),
+		},
+	}
+	require.NoError(t, refresher.refresh(context.Background(), account))
+
+	watermark, ok := account.Credentials["last_token_refresh_at"]
+	require.True(t, ok, "共用换票实现必须写入保活水位，否则后台会把请求路径活跃账号误判为保活到期")
+	ts, ok := watermark.(int64)
+	require.True(t, ok, "水位必须是 Unix 秒（int64）")
+	require.WithinDuration(t, time.Now(), time.Unix(ts, 0), time.Minute, "水位应更新为本次换票时刻")
+
+	// 落库的整包凭据里也必须带水位（persistAccountCredentials 原样持久化）。
+	require.NotNil(t, repo.savedCredentials, "已落库账号必须持久化换票结果")
+	saved, ok := repo.savedCredentials["last_token_refresh_at"]
+	require.True(t, ok, "落库凭据必须包含保活水位")
+	require.Equal(t, ts, saved)
+}
+
+// TestTraeTokenRefresher_RefreshWritesKeepaliveWatermark 钉住后台换票成功必须写入
+// last_token_refresh_at 水位 —— 定期保活的唯一输入。
+func TestTraeTokenRefresher_RefreshWritesKeepaliveWatermark(t *testing.T) {
+	newToken := zzTraeJWT(t, time.Now().Add(96*time.Hour).Unix())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Result":{"Token":"` + newToken + `","RefreshToken":"rt-rotated"}}`))
+	}))
+	defer srv.Close()
+
+	account := &Account{
+		ID:       401,
+		Platform: PlatformTrae,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"access_token":          zzTraeJWT(t, time.Now().Add(time.Hour).Unix()),
+			"refresh_token":         "rt-old",
+			"oauth_base_url":        strings.TrimSuffix(srv.URL, "/"),
+			"last_token_refresh_at": time.Now().Add(-60 * 24 * time.Hour).Unix(),
+		},
+	}
+	r := NewTraeTokenRefresher(nil, nil, modelSyncInsecureTestConfig())
+	next, err := r.Refresh(context.Background(), account)
+	require.NoError(t, err)
+
+	watermark, ok := next["last_token_refresh_at"]
+	require.True(t, ok, "换票成功必须写入保活水位，否则保活节奏永远无法建立")
+	ts, ok := watermark.(int64)
+	require.True(t, ok, "水位必须是 Unix 秒（int64）")
+	require.WithinDuration(t, time.Now(), time.Unix(ts, 0), time.Minute,
+		"水位应更新为本次换票时刻")
+
+	// 写入水位后，同一账号立即进入「保活周期内」状态（expires 未知也不触发保活）。
+	account.Credentials = next
+	require.False(t, r.NeedsRefresh(account, 30*time.Minute),
+		"刚换完票不应再被判为保活到期")
+}
+
 // TestTokenRefreshService_RegistersTrae 注册 Trae 后必须出现在候选平台列表里，
 // 且必须打开 IncludeAPIKeyPlatforms（否则仓储的 type='oauth' 硬条件会把 Trae 全部排除）。
 //
